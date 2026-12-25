@@ -171,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.17"
+    assert mod.__version__ == "3.18"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -1300,7 +1300,7 @@ def main():
     mod.static_field = saved_field
     plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.17" in line for line in plugin.journal)
+    assert any("version 3.18" in line for line in plugin.journal)
     # 3.14: состояние рычага размера обязано быть видно в журнале — иначе «не сработало» и
     # «не включено» неотличимы
     assert any("periscope size lever on" in line for line in plugin.journal), plugin.journal
@@ -1513,6 +1513,12 @@ def main():
         plugin.maybe_tele_rebind(3.0)
         assert len(scheduled) == 2, scheduled
         plugin.size_closed = False
+        # общий предел за запуск: после TELE_REBIND_TOTAL просьб больше не шлём, даже при новых заходах
+        plugin.tele_rebind_total = mod.TELE_REBIND_TOTAL
+        plugin.maybe_tele_rebind(1.5)
+        plugin.maybe_tele_rebind(3.0)
+        assert len(scheduled) == 2, scheduled
+        plugin.tele_rebind_total = 0
 
         # сам перезапуск: rebindCamera у текущей сессии и понятная строка в журнале
         calls = []
@@ -1661,14 +1667,14 @@ def main():
     # 1.00× — список не трогаем вообще: иначе кружок на 1× стал бы кадром с 70 мм
     big = _Size(4080, 3072)
     ask = _Size(1792, 1008)
-    plugin.zoom_last_ask = 1.0
+    plugin.zoom_last_ask = plugin.zoom_wish = 1.0
     plugin.journal = []
     assert plugin.tele_preview_size(_Sizes([big, ask])) is None
     assert plugin.journal == [] and plugin.size_tries == 0
 
     # 3.00× — самый большой перископный размер из списка уходит на первое место
     small = _Size(4096, 2304)
-    plugin.zoom_last_ask = 3.0
+    plugin.zoom_last_ask = plugin.zoom_wish = 3.0
     plugin.journal = []
     res = plugin.tele_preview_size(_Sizes([ask, small, big]))
     assert res is not None and res.items[0] is small, res.items if res else None
@@ -1681,6 +1687,16 @@ def main():
     mod.is_front = lambda session: True
     assert plugin.tele_preview_size(_Sizes([ask, small])) is None
     mod.is_front = lambda session: False
+
+    # 3.17: пересборка превью (bind_begin) сбрасывает zoom_last_ask, но зум 3× остаётся — размер должен встать
+    plugin.zoom_last_ask = None
+    plugin.size_pending = None
+    plugin.journal = []
+    res = plugin.tele_preview_size(_Sizes([ask, small, big]))
+    assert res is not None and res.items[0] is small, "rebuild after a rebind must still apply the size"
+    plugin.zoom_wish = None                  # зум ещё ни разу не запрошен — ничего не трогаем
+    assert plugin.tele_preview_size(_Sizes([ask, small, big])) is None
+    plugin.zoom_wish = 3.0
 
     # приложение отфильтровало перископные размеры само: это ответ, а не молчание
     plugin.journal = []
