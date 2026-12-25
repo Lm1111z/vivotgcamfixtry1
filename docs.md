@@ -361,3 +361,33 @@ id нет → кнопки модулей строятся только из д�
   `CameraLensStops` сам построит теле-стоп по отношению FOV);
 - `physical=none (count=0)` → суб-камер действительно нет, тогда 4.0 = резкость цифрового 3×
   через разрешение (уже видно, что HAL даёт `max=4096x3072` при ~1792×1008 у приложения).
+
+## 3.5: перископ виден — и как теперь выбирать механизм 4.0
+
+Факт из журнала 3.4: `physical=2,3,4` у camera 0. То есть HAL отдаёт список суб-модулей,
+и «Vivo скрывает перископ» было артефактом читателя коллекций. Детали модулей при этом не
+читались: `getPhysicalCameraCharacteristics` — метод HAL-интерфейса `ICameraDevice`, а не класса
+`android.hardware.camera2.CameraCharacteristics`; для приложения правильный вход —
+`CameraManager.getCameraCharacteristics(physicalId)` (в документации явно разрешён «physical
+camera ID that can only be used as part of a logical multi-camera»). Запасной — статика
+`PHYSICAL_CAMERA_SENSOR_INFO` (API 34+).
+
+Идентификация телемодуля (как в `CameraLensStops`): `ratio = tan(½FOV_логическая) / tan(½FOV_модуль)`,
+где `tan(½FOV) = диагональ / (2 × фокусная)`. Для X300: main 6,25 мм @ 1/1,4″ (11,43 мм) →
+эквивалент ≈23 мм; перископ ≈13,3 мм @ 1/1,95″ (8,21 мм) → ratio ≈3,0; ширик ≈2,0 мм @ 1/2,76″
+(5,80 мм) → ratio ≈0,65. Именно эти числа и ищем в новой строке `cam N: … ratio=…x`.
+
+Варианты механизма 4.0, в порядке реалистичности:
+
+1. **Пусть HAL переключится сам.** Логическая камера обязана менять активный модуль по зуму
+   (`LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` в результатах). Если `zoom: the request asks for
+   3.00x` появится — приложение зум просит, а HAL не переключается (частая причина: threshold
+   выше 3.0 или неподходящий размер потока). Тогда правка — поднять запрашиваемый ratio
+   (`CONTROL_ZOOM_RATIO` в билдер, упакованный в Float по той же схеме, что Integer в 2.5).
+2. **Поток напрямую с модуля** через `OutputConfiguration.setPhysicalCameraId()`: по AOSP
+   «physical camera streams are supported only for non-reprocessing requests and only for
+   monochrome and bayer sensors» — то есть приложение получит сырой бayer, которого у Telegram
+   нет в конвейере. Для кружков это путь в никуда, но `phys_keys=N` покажет, что HAL вообще
+   разрешает физические запросы.
+3. **Разрешение вместо линзы:** если HAL переключаться не хочет, единственный способ поднять
+   резкость 3× — больший исходный размер (журнал даёт `max=4096x3072@…fps`).
