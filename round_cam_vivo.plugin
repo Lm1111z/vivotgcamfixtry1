@@ -8,9 +8,10 @@ __description__ = (
     "стабилизацию, кнопки зума остаются родными (телевик на своём месте), не открывшаяся камера "
     "перезапускается сама, запись не замирает раз в 10 секунд. Это правка плагина Round Cam Fix "
     "(Pixel) 1.2 для Vivo X300. Про зум: кнопки 0,7 / 1 / 3 оставлены родными; отдельного модуля 6× "
-    "на X300 нет, а перископ 3× (70 мм) телефон не отдаёт сторонним приложениям — в журнале видно "
-    "«camera ids: 0, 1» и «physical=none», — поэтому 3× в кружках остаётся цифровым кропом, и "
-    "плагином это не включается. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
+    "на X300 нет. Доступен ли сторонним приложениям перископ 3× (70 мм) — решает один журнал "
+    "версии 3.4: строка «physical=none» в 3.2–3.3 была ошибкой самого плагина (его читатель умел "
+    "разворачивать только Java-массивы, а getPhysicalCameraIds() отдаёт java.util.Set), поэтому тот "
+    "вывод отозван. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
     "Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и "
     "сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и "
     "камеры».\n\n"
@@ -20,16 +21,17 @@ __description__ = (
     "V2509A, Android 17: the preview stopped shaking). Also: seamless camera switching no longer "
     "disables stabilization, the zoom buttons stay native, a camera that failed to open restarts by "
     "itself, and recording does not freeze every "
-    "10 seconds. About zoom: the buttons stay 0.7 / 1 / 3; the X300 has no 6x module and it does not "
-    "give third-party apps its 3x periscope (the journal shows camera ids: 0, 1 and physical=none), "
-    "so 3x in video messages stays a digital crop and no plugin can switch it on. A port of "
-    "Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram "
+    "10 seconds. About zoom: the buttons stay 0.7 / 1 / 3 and the X300 has no 6x module. Whether "
+    "third-party apps can reach the 3x periscope (70 mm) is answered by a single 3.4 journal: the "
+    "physical=none line in 3.2 and 3.3 was this plugin's own bug (its reader only understood Java "
+    "arrays, while getPhysicalCameraIds() returns a java.util.Set), so that verdict is withdrawn. "
+    "A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram "
     "or AyuGram Preferences → Chats → Camera → Camera Type: Camera X; everything in the plugin is "
     "already on. If the settings screen does not open, the log and the camera report can be copied "
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.3"
+__version__ = "3.4"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -68,6 +70,7 @@ CAMERA2_INTEROP = "androidx.camera.camera2.interop.Camera2Interop$Extender"
 CAMERA2_INFO = "androidx.camera.camera2.interop.Camera2CameraInfo"
 CAMERA_CHARS = "android.hardware.camera2.CameraCharacteristics"
 CAPTURE_REQUEST = "android.hardware.camera2.CaptureRequest"
+CAMERA_METADATA = "android.hardware.camera2.CameraMetadata"
 CAMERA_DEVICE = "android.hardware.camera2.CameraDevice"
 
 # CameraMetadata: LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1 (в 1.5 было наоборот)
@@ -221,7 +224,12 @@ def sdk_int() -> int:
 
 
 def java_items(value) -> list:
-    """Java-массив → список объектов."""
+    """Java-массив или коллекция → список Python-объектов.
+
+    Через java.lang.reflect.Array читаются только массивы. getPhysicalCameraIds() отдаёт
+    java.util.Set, и раньше такой вызов молча превращался в пустой список — из-за этого журнал
+    3.2 и 3.3 врал про «physical=none» на телефоне, который объявляет LOGICAL_MULTI_CAMERA.
+    Поэтому добавлены обход через iterator() и toArray()."""
     out = []
     if value is None:
         return out
@@ -229,6 +237,23 @@ def java_items(value) -> list:
         array = jclass("java.lang.reflect.Array")
         for i in range(array.getLength(value)):
             out.append(array.get(value, i))
+        if out:
+            return out
+    except Exception:
+        pass
+    try:  # Set / List: iterator()
+        it = value.iterator()
+        while it.hasNext():
+            out.append(it.next())
+        if out:
+            return out
+    except Exception:
+        pass
+    try:  # Collection.toArray(): массив, читаем его тем же рефлексивным путём
+        array = jclass("java.lang.reflect.Array")
+        items = array.getLength(value.toArray())
+        for i in range(items):
+            out.append(array.get(value.toArray(), i))
     except Exception:
         pass
     return out
@@ -309,6 +334,43 @@ def new_instance(cls_name, *args):
         return ctor.newInstance(*args)
     except TypeError:
         return ctor.newInstance(jarray(jclass("java.lang.Object"))(list(args)))
+
+
+# Номера REQUEST_AVAILABLE_CAPABILITIES_* между версиями Android меняются (в сети гуляют и 11,
+# и 17, и 18 для LOGICAL_MULTI_CAMERA), поэтому значения читаем из самого CameraMetadata.
+CAP_NAMES = (
+    "BACKWARD_COMPATIBLE", "MANUAL_SENSOR", "MANUAL_POST_PROCESSING", "AUTO_FLASH", "MOTOR",
+    "SCENE_MODES", "HOT_PIXEL", "SENSOR_PATTERN", "BURST_CAPTURE", "CLIENT",
+    "READ_SENSOR_SETTINGS", "HIGH_SPEED_VIDEO", "COLOR_CORRECTION", "PRIVATE",
+    "YUV_REPROCESSING", "PRIVATE_REPROCESSING", "CONCURRENT_CAMERA", "EXTENDED_MAX_ZOOM_RATIO",
+    "ULTRA_HIGH_RESOLUTION_SENSOR", "LOGICAL_MULTI_CAMERA", "MONOCHROME", "COLOR_SPACE_PROFILES",
+    "SENSOR_PROFILE", "STREAM_USE_CASE", "DYNAMIC_RANGE_TEN_BIT", "DEPTH_OUTPUT",
+)
+_caps = [None]  # имя константы → её числовое значение
+
+
+def cap_values() -> dict:
+    if _caps[0] is None:
+        found = {}
+        for name in CAP_NAMES:
+            try:
+                found[name] = int(static_field(CAMERA_METADATA, "REQUEST_AVAILABLE_CAPABILITIES_" + name))
+            except Exception:
+                continue
+        _caps[0] = found
+    return _caps[0]
+
+
+def cap_names(caps) -> str:
+    """Список возможностей камеры человекочитаемыми именами; неизвестные номера — как n<число>."""
+    m = {v: k.lower() for k, v in cap_values().items()}
+    out = []
+    for c in caps:
+        try:
+            out.append(m.get(int(c), f"n{int(c)}"))
+        except Exception:
+            out.append("?")
+    return ",".join(out) if out else "-"
 
 
 def java_type_name(obj) -> str:
@@ -921,12 +983,12 @@ class RoundCamVivoPlugin(BasePlugin):
                 lambda: Header(text=tr("Основная камера", "Rear camera")),
                 lambda: Switch(key="tele_stop", default=False,
                                text=tr("Кнопка телевика на 5× (Pixel)", "Telephoto button at 5× (Pixel)"),
-                               subtext=tr("Переписывает родные зум-стопы под Pixel 11 Pro. На Vivo X300 не "
-                                          "нужно и не поможет: телефон не отдаёт сторонним приложениям "
-                                          "перископ (в журнале physical=none), так что 3× — кроп",
-                                          "Rewrites the native zoom stops for a Pixel 11 Pro. On the Vivo X300 it "
-                                          "does nothing useful: the phone keeps its periscope from third-party "
-                                          "apps (the journal shows physical=none), so 3x is a digital crop")),
+                               subtext=tr("Переписывает родные зум-стопы под Pixel 11 Pro. На Vivo X300 "
+                                          "пока менять нечего: есть ли у приложения перископ, скажет журнал "
+                                          "3.4 — строки physical=… и zoom verdict:",
+                                          "Rewrites the native zoom stops for a Pixel 11 Pro. On the Vivo X300 "
+                                          "there is nothing to rewrite yet: the 3.4 journal says whether the "
+                                          "app can reach the periscope (physical=… and zoom verdict:)")),
                 lambda: Switch(key="rear_no_60", default=False,
                                text=tr("30 FPS на тылу ради стабилизации", "30 fps on the rear for stabilization"),
                                subtext=tr("Электронная стабилизация на многих телефонах работает только до 30 кадров. "
@@ -1008,11 +1070,19 @@ class RoundCamVivoPlugin(BasePlugin):
             manager = app_context().getSystemService("camera")
             ids = java_items(manager.getCameraIdList())
             lines.append("camera ids: " + ", ".join(str(i) for i in ids) + f" ({len(ids)} total)")
+            with_phys = []
             for cam_id in ids:
                 try:
                     lines.append(self.camera_line(manager, cam_id))
+                    pids, _note = self.camera_shape(manager.getCameraCharacteristics(cam_id))
+                    if pids:
+                        with_phys.append(f"{cam_id}→{'/'.join(pids)}")
                 except Exception as e:
                     lines.append(f"camera {cam_id}: {e}")
+            lines.append("zoom verdict: " + ("sub-cameras are visible (" + ", ".join(with_phys)
+                         + ") — the telephoto can be reached" if with_phys else
+                         "no sub-cameras are exposed to third-party apps, so 3× and up is a digital "
+                         "crop; the periscope cannot be switched on from a plugin"))
         except Exception as e:
             lines.append(f"cameras: {e}")
         return " | ".join(lines) if lines else "cameras: not available"
@@ -1021,9 +1091,10 @@ class RoundCamVivoPlugin(BasePlugin):
         """Что видно внутри логической камеры: фокусные и зум каждого физического модуля.
 
         По этому решается вопрос про телевик: перископ Vivo X300 — это 70 мм эквивалента,
-        его физическая фокусная сильно больше 6,25 мм у основного модуля. Если список пуст
-        или вызов падает, приложение не может переключиться на перископ — кнопка 3× остаётся
-        цифровым кропом."""
+        его физическая фокусная сильно больше 6,25 мм у основного модуля. Пустой список означает
+        «приложение не видит суб-камеры» только вместе с count=0: до 3.4 этот же случай рождала
+        ошибка читателя коллекций (он понимал только массивы), поэтому empty без size не считаем
+        диагнозом."""
         out = []
         for pid in pids[:4]:
             try:
@@ -1051,17 +1122,32 @@ class RoundCamVivoPlugin(BasePlugin):
 
     @staticmethod
     def stream_note(chars) -> str:
-        """Сколько размеров превью даёт камера и самый большой из них: по нему видно, есть ли
-        запас разрешения, чтобы цифровой зум 3× оставался резким."""
+        """Потоки превью этой камеры: сколько размеров, самые большие и какая частота на самом
+        крупном. Приложение для кружка берёт ~1792×1008, поэтому по max=…@…fps видно, есть ли
+        запас разрешения — единственный оставшийся рычаг резкости на цифровом 3×."""
         try:
-            sizes = java_items(chars.get(static_field(CAMERA_CHARS, "SCALER_STREAM_CONFIGURATION_MAP"))
-                               .getOutputSizes(jclass("android.graphics.SurfaceTexture")))
-            best = None
+            stc = jclass("android.graphics.SurfaceTexture")
+            cfg = chars.get(static_field(CAMERA_CHARS, "SCALER_STREAM_CONFIGURATION_MAP"))
+            sizes = java_items(cfg.getOutputSizes(stc))
+            pairs = []
             for size in sizes:
-                w, h = jnum(size.getWidth()), jnum(size.getHeight())
-                if best is None or w * h > best[0] * best[1]:
-                    best = (w, h)
-            return f"streams={len(sizes)}, max={best[0]}x{best[1]}" if best else "streams=0"
+                try:
+                    pairs.append((jnum(size.getWidth()), jnum(size.getHeight())))
+                except Exception:
+                    continue
+            if not pairs:
+                return "streams=0"
+            uniq = sorted(set(pairs), key=lambda wh: wh[0] * wh[1], reverse=True)
+            fps = "?"
+            try:
+                big = [sz for sz in sizes
+                       if (jnum(sz.getWidth()), jnum(sz.getHeight())) == uniq[0]][0]
+                dur = jnum(cfg.getOutputMinFrameDuration(stc, big))
+                fps = f"{round(1e9 / dur)}" if dur > 0 else "inf"
+            except Exception:
+                pass
+            return (f"streams={len(pairs)}, max={uniq[0][0]}x{uniq[0][1]}@{fps}fps, "
+                    "sizes=" + ", ".join(f"{w}x{h}" for w, h in uniq[:3]))
         except Exception as e:
             return f"streams=? ({one_line(e, 50)})"
 
@@ -1095,17 +1181,21 @@ class RoundCamVivoPlugin(BasePlugin):
                      + ("/preview" if STAB_PREVIEW in modes else ""))
         ois = int_list(chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
         parts.append("ois=" + ("on" if OPTICAL_ON in ois else "-"))
-        parts.append(phys_err if phys_err else
-                     "physical=" + (",".join(physical) if physical else "none"))
+        parts.append("physical=" + (",".join(physical) if physical else
+                                     ("none (" + phys_err + ")" if phys_err else "none")))
         if pids:
             details = self.physical_details(chars, pids)
             if details:
                 parts.append(details)
         caps = int_list(chars.get(static_field(CAMERA_CHARS, "REQUEST_AVAILABLE_CAPABILITIES")))
-        parts.append("caps=" + (",".join(str(c) for c in caps) if caps else "-"))
-        # 18 = LOGICAL_MULTI_CAMERA, 15 = CONCURRENT_CAMERA: без них перископ не открыть
-        parts.append("logical=" + ("yes" if 18 in caps else "-"))
-        parts.append("concurrent=" + ("yes" if 15 in caps else "-"))
+        known = cap_values()
+        parts.append("caps=" + cap_names(caps))
+        # без LOGICAL_MULTI_CAMERA перископ в этой камере открыться не может в принципе
+        logical, concurrent = known.get("LOGICAL_MULTI_CAMERA"), known.get("CONCURRENT_CAMERA")
+        parts.append("logical=" + ("yes" if logical is not None and logical in caps else
+                                   ("?" if logical is None else "-")))
+        parts.append("concurrent=" + ("yes" if concurrent is not None and concurrent in caps else
+                                      ("?" if concurrent is None else "-")))
         parts.append(self.stream_note(chars))
         parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
         return f"camera {cam_id}: " + ", ".join(parts)
@@ -1527,15 +1617,31 @@ class RoundCamVivoPlugin(BasePlugin):
         перископ и ширик отдельными камерами (Vivo X300). Отдельно фиксируем исключение:
         «не удалось прочитать» и «камер нет» — это разные диагнозы."""
         try:
-            return [str(pid) for pid in java_items(chars.getPhysicalCameraIds())], ""
+            raw = chars.getPhysicalCameraIds()
         except Exception as e:
             return [], f"error ({one_line(e, 70)})"
+        if raw is None:
+            return [], "null"
+        size = None
+        for reader in ("size", "length"):
+            try:
+                size = jnum(getattr(raw, reader)())
+                break
+            except Exception:
+                continue
+        try:
+            ids = [str(pid) for pid in java_items(raw)]
+        except Exception as e:
+            return [], f"unreadable ({one_line(e, 50)}, size={size})"
+        if not ids and size:
+            return [], f"iteration failed (size={size})"
+        return ids, (f"count={size}" if size is not None else "")
 
     @staticmethod
     def lens_name(ratio, real_lens=True) -> str:
         """Какая линза стоит за зум-стопом Vivo X300: 0,65× — ширик 15 мм, 1× — 200 МП 23 мм,
-        3× — перископ 70 мм. Отдельного модуля 6× на X300 нет: в родной камере это кроп
-        с перископа (140 мм эквивалент), а не четвёртая линза."""
+        3× — перископ 70 мм, если он вообще доступен приложению (real_lens). Отдельного модуля
+        6× нет: в родной камере это кроп с перископа (140 мм эквивалента)."""
         if ratio < 0.85:
             return "ultrawide" if real_lens else "wider FOV"
         if ratio <= 1.6:
@@ -1576,14 +1682,14 @@ class RoundCamVivoPlugin(BasePlugin):
             try:
                 if cam_id is not None:
                     phys, err = self.camera_shape(self.characteristics_of(cam_id))
-                    if err:
+                    if phys:
+                        note = " — the telephoto module is exposed: " + ", ".join(phys)
+                    elif err and not err.startswith("count="):
                         note = f" — the sub-camera list could not be read ({err})"
-                    elif not phys:
+                    else:
                         real = False
                         note = (" — this phone hands third-party apps no sub-cameras, so the stop"
                                 " above 1× is a digital crop, not the periscope")
-                    else:
-                        note = " — the telephoto module is exposed: " + ", ".join(phys)
             except Exception:
                 pass
             self.log_once(f"stops-native-{cam_id}",

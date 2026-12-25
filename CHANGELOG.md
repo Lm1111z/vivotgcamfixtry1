@@ -1,5 +1,27 @@
 # Изменения
 
+## 3.4 — «physical=none» был ошибкой плагина, вывод про перископ отозван
+
+`getPhysicalCameraIds()` отдаёт `java.util.Set`, а `java_items()` разворачивал только
+Java-массивы через `java.lang.reflect.Array`: на коллекции он ловил исключение, молча возвращал
+`[]`, и `camera_line` печатал `physical=none`. Ровно этот вывод в 3.3 я объявил причиной
+недоступности телевика — он был неверным.
+
+- `java_items()`: массив → `iterator()` → `toArray()`; пустой результат больше не путается с
+  непровариваемой коллекцией.
+- `camera_shape()` возвращает `(id, пояснение)`: `physical=2,3`, `physical=none (count=0)`,
+  `physical=none (iteration failed (size=2))`, `physical=error (…)`; `lens_stops` и
+  `zoom verdict:` используют те же четыре случая.
+- `caps`: значения `REQUEST_AVAILABLE_CAPABILITIES_*` читаются из `CameraMetadata` на устройстве
+  и печатаются именами (`logical_multi_camera`, `concurrent_camera`, …). В 3.3 `logical=yes`
+  считалось от номера 18, а это тоже была догадка — нумерация констант между версиями меняется.
+- `streams=…`: добавлены `@fps` самого большого размера (`getOutputMinFrameDuration`) и топ-3
+  размера — данные для второго рычага качества 3× (разрешение вместо линзы).
+- Описание плагина (RU/EN) и subtext `tele_stop`: ложный запрет «перископ недоступен» убран.
+- Смоук-тест: `Set` через `iterator()` доходит до `camera_shape`; четыре разных диагноза;
+  подписи стопов `digital crop` / `could not be read` / `telephoto module is exposed`; имена
+  возможностей без Java деградируют в `n<число>`.
+
 ## 3.3 — телевик на X300 недоступен: вывод по журналу 3.2
 
 ```

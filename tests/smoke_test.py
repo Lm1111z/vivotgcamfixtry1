@@ -151,7 +151,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.3"
+    assert mod.__version__ == "3.4"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -243,6 +243,87 @@ def main():
     assert any("recording at 30 fps" in line for line in plugin.journal)
     mod.get_field, mod.is_dual, mod.jnum = orig_field, orig_dual, orig_jnum
     plugin.settings = {}
+
+    # 3.4: capability numbers are read from CameraMetadata, never hardcoded (they move between
+    # Android versions); without Java every number must degrade to n<number> instead of a wrong name
+    assert mod.cap_values() == {}
+    assert mod.cap_names([0, 11, 18]) == "n0,n11,n18"
+    assert mod.cap_names([]) == "-"
+
+    class _Chars:
+        def __init__(self, ids, size=None, boom=False):
+            self.ids, self.size, self.boom = ids, size, boom
+
+        def getPhysicalCameraIds(self):  # noqa: N802
+            if self.boom:
+                raise RuntimeError("SecurityException")
+            if self.size is not None:
+                return _SizedSet(self.size)
+            return self.ids
+
+    class _SizedSet:
+        """java.util.Set-like: size() есть, итерировать our array-reader не умеет."""
+
+        def __init__(self, n):
+            self.n = n
+
+        def size(self):
+            return self.n
+
+    assert mod.RoundCamVivoPlugin.camera_shape(_Chars([])) == ([], "")
+    assert mod.RoundCamVivoPlugin.camera_shape(_Chars([], size=0)) == ([], "count=0")
+    ids, note = mod.RoundCamVivoPlugin.camera_shape(_Chars([], size=2))
+    assert ids == [] and note.startswith("iteration failed"), note
+    ids, note = mod.RoundCamVivoPlugin.camera_shape(_Chars([], boom=True))
+    assert ids == [] and note.startswith("error"), note
+    # a stream map we cannot read must not break the report
+    assert mod.RoundCamVivoPlugin.stream_note(_Chars([])).startswith("streams=?")
+    # a Set of ids now survives java_items (this is what silently returned [] up to 3.3)
+    class _Set:
+        def __init__(self, items):
+            self.items = items
+
+        def size(self):
+            return len(self.items)
+
+        def iterator(self):
+            it = iter(self.items)
+
+            class _It:
+                def hasNext(self):  # noqa: N802
+                    try:
+                        _It.nxt = next(it)
+                        return True
+                    except StopIteration:
+                        return False
+
+                def next(self):  # noqa: N802
+                    return _It.nxt
+            return _It()
+
+    ids, note = mod.RoundCamVivoPlugin.camera_shape(_Chars(_Set(["2", "3"])))
+    assert ids == ["2", "3"], (ids, note)
+
+    # the stops verdict distinguishes "no sub-cameras" from "could not read them"
+    chars_of, shape = plugin.characteristics_of, plugin.camera_shape
+    plugin.characteristics_of = lambda cam_id: _Any()
+    plugin.camera_shape = lambda chars: ([], "count=0")
+    plugin.journal, plugin.logged_once = [], set()
+    plugin.lens_stops([0.7, 1.0, 3.0], "0", 10.0)
+    assert any("3× (digital crop)" in line and "no sub-cameras" in line for line in plugin.journal)
+    plugin.camera_shape = lambda chars: ([], "iteration failed (size=2)")
+    plugin.logged_once = set()
+    plugin.journal = []
+    plugin.lens_stops([0.7, 1.0, 3.0], "0", 10.0)
+    assert any("could not be read" in line and "3× (telephoto)" in line for line in plugin.journal)
+    plugin.camera_shape = lambda chars: (["2", "3"], "count=2")
+    plugin.logged_once = set()
+    plugin.journal = []
+    plugin.lens_stops([0.7, 1.0, 3.0], "0", 10.0)
+    assert any("the telephoto module is exposed: 2, 3" in line
+               and "3× (telephoto)" in line for line in plugin.journal)
+    del plugin.camera_shape, plugin.characteristics_of
+    plugin.camera_shape, plugin.characteristics_of = shape, chars_of
 
     # the request builder is only touched while a round camera is being opened or is open
     plugin.clear_state()
@@ -376,11 +457,14 @@ def main():
     src = open(PLUGIN, encoding="utf-8").read()
     needles = ["NO_PLAN", "STAB_RECHECK", "getPhysicalCameraCharacteristics",
                "def camera_shape", "self.stream_note", "REQUEST_AVAILABLE_CAPABILITIES",
-               "getOutputSizes", "logical=", "streams=", "physical=", "camera ids: "]
+               "getOutputSizes", "getOutputMinFrameDuration", "cap_values", "cap_names",
+               "REQUEST_AVAILABLE_CAPABILITIES_", "LOGICAL_MULTI_CAMERA", "zoom verdict:",
+               "value.iterator()", "value.toArray()",
+               "logical=", "streams=", "physical=", "camera ids: "]
     for needle in needles:
         assert needle in src, needle
     assert plugin.absent == ()
-    assert any("version 3.3" in line for line in plugin.journal)
+    assert any("version 3.4" in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
