@@ -7,16 +7,16 @@
     {
       "id": "round_cam_vivo",
       "name": "Round Cam Fix (Vivo)",
-      "version": "3.1",
+      "version": "3.2",
       "file": "round_cam_vivo.plugin",
-      "sha256": "cc6be4f72587e6bdbd0117d09e33849edcab76d76653bcb7f3816cd503cce65f",
-      "size": 81408,
+      "sha256": "8b7ee1b7b0f736c6a33d009d4fa633c90624eaa05f8384d36dec30797b01fb2d",
+      "size": 86646,
       "description": "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X. Стабилизация работает: плагин пишет в запрос камеры те же ключи, что и Camera2-путь самого приложения — оптическая стабилизация включена, электронная выключена (проверено на Vivo X300, V2509A, Android 17: кадр перестал дрожать). Кроме этого: бесшовное переключение камер больше не выключает стабилизацию, кнопки зума остаются родными (телевик на своём месте), не открывшаяся камера перезапускается сама, запись не замирает раз в 10 секунд. Кнопка 3× на Vivo X300 и есть перископ (70 мм) — отдельного модуля 6× в этом телефоне нет. Это правка плагина Round Cam Fix (Pixel) 1.2 для Vivo X300. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и камеры».\n\nEN: Video message camera fix for Vivo X300 and other Camera X phones. Stabilization actually works: the plugin writes the same keys into the camera request that the app's own Camera2 path writes — optical stabilization on, electronic stabilization off (verified on the Vivo X300, V2509A, Android 17: the preview stopped shaking). Also: seamless camera switching no longer disables stabilization, the zoom buttons stay native (the telephoto lens sits where the phone put it), a camera that failed to open restarts by itself, and recording does not freeze every 10 seconds. A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram or AyuGram Preferences → Chats → Camera → Camera Type: Camera X; everything in the plugin is already on. If the settings screen does not open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”.",
       "author": "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300",
       "category": [
         "media"
       ],
-      "updated_at": "2026-12-25T13:03:39Z",
+      "updated_at": "2026-12-25T13:23:45Z",
       "app_version": ">=13.1.1"
     }
   ]

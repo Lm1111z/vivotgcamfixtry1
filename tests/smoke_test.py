@@ -151,7 +151,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.1"
+    assert mod.__version__ == "3.2"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -260,37 +260,58 @@ def main():
     assert b.written == []
     plugin.stab_fail = False
     # the rear camera: both keys go in, and the journal shows the value class that landed
+    calls = {"chars": 0}
     orig = mod.is_front, plugin.session, plugin.camera_characteristics, plugin.request_stab_plan
+
+    def counted_chars():
+        calls["chars"] += 1
+        return _Any()
+
     mod.is_front = lambda session: False
     plugin.session = lambda: _Any()
-    plugin.camera_characteristics = lambda: _Any()
+    plugin.camera_characteristics = counted_chars
     plugin.request_stab_plan = lambda chars: (
         [("ois-key", 1, "optical stabilization on"), ("stab-key", 0, "electronic stabilization off")],
         "optical stabilization on, electronic off (same as the app's Camera2 path)")
     plugin.apply_request_stabilization(b)
     assert [k for k, _v in b.written] == ["ois-key", "stab-key"]
     assert plugin.stab_written is True and plugin.stab_sets == 1 and plugin.stab_fail is False
+    assert plugin.stab_plan == [("ois-key", 1), ("stab-key", 0)]  # boxed once, reused every frame
+    assert calls["chars"] == 1
     assert any("keys in capture request #1" in line for line in plugin.journal)
     assert any("written as int, the request holds" in line for line in plugin.journal)
     assert any("optical stabilization on, electronic off" in line for line in plugin.journal)
-    # every later request gets the keys too: CameraX rebuilds the capture request
-    plugin.apply_request_stabilization(b)
-    assert plugin.stab_sets == 2 and len([line for line in plugin.journal
-                                          if "optical stabilization on, electronic off" in line]) == 1
+    # CameraX rebuilds the request on every frame: the keys go in silently, no Java lookups
+    for _i in range(30):
+        plugin.apply_request_stabilization(b)
+    assert plugin.stab_sets == 31 and calls["chars"] == 1
+    assert len([k for k, _v in b.written]) == 2 + 60
+    assert len([line for line in plugin.journal if "keys in capture request" in line]) == 1
+    assert len([line for line in plugin.journal
+                if "optical stabilization on, electronic off" in line]) == 1
+    # closing the camera prints one summary line instead of 116 like in 3.1
+    plugin.journal = []
+    plugin.stab_summary()
+    assert plugin.stab_sets == 0 and plugin.stab_plan is None
+    assert any("the keys went into 31 capture requests while the camera was open" in line
+               for line in plugin.journal)
+    plugin.journal = []
+    plugin.stab_summary()
+    assert plugin.journal == []  # nothing written since the last summary -> nothing to report
 
     # the front camera stays with CameraX unless front_stab_keys is turned on
-    plugin.stab_written, plugin.stab_fail, plugin.stab_sets = False, False, 0
-    plugin.journal = []
+    plugin.stab_written, plugin.stab_fail, plugin.stab_sets, plugin.stab_plan = False, False, 0, None
     b2 = _Builder()
     mod.is_front = lambda session: True
     plugin.request_stab_plan = lambda chars: ([("stab-key", 1, "EIS on")], "electronic stabilization on")
     plugin.apply_request_stabilization(b2)
-    assert b2.written == [] and plugin.stab_sets == 0
+    assert b2.written == [] and plugin.stab_sets == 0 and plugin.stab_plan is mod.NO_PLAN
     assert any("the front camera is left to CameraX" in line for line in plugin.journal)
     plugin.settings = {"front_stab_keys": True}
+    plugin.stab_plan = None
     plugin.apply_request_stabilization(b2)
     assert [k for k, _v in b2.written] == ["stab-key"] and plugin.stab_sets == 1
-    assert any("keys in capture request #1" in line for line in plugin.journal)
+    assert plugin.stab_front is True
     assert any("electronic stabilization on" in line for line in plugin.journal)
     plugin.settings = {}
     mod.is_front = lambda session: False
@@ -299,14 +320,16 @@ def main():
     plugin.request_stab_plan = lambda chars: (
         [("ois-key", 1, "optical stabilization on"), ("stab-key", 0, "electronic stabilization off")],
         "optical stabilization on, electronic off (same as the app's Camera2 path)")
+
     class _Reject(_Builder):
         def set(self, key, value):
             raise ClassCastException("java.lang.Long cannot be cast to java.lang.Integer")
-    plugin.stab_written, plugin.stab_fail, plugin.stab_sets = False, False, 0
+
+    plugin.stab_written, plugin.stab_fail, plugin.stab_sets, plugin.stab_plan = False, False, 0, None
     plugin.apply_request_stabilization(_Reject())
-    assert plugin.stab_fail is True and plugin.stab_sets == 0
+    assert plugin.stab_fail is True and plugin.stab_sets == 0 and plugin.stab_plan is None
     b3 = _Builder()
-    plugin.apply_request_stabilization(b3)  #stopped after the refusal: no hammering on the hot path
+    plugin.apply_request_stabilization(b3)  # stopped after the refusal: no hammering on the hot path
     assert b3.written == []
     assert any("refused optical stabilization on" in line for line in plugin.journal)
     mod.is_front, plugin.session, plugin.camera_characteristics, plugin.request_stab_plan = orig
@@ -344,9 +367,14 @@ def main():
     assert "android.hardware.camera2.impl.CameraDeviceImpl" in mod.IMPL_CLASSES[mod.CAMERA_DEVICE]
     assert not hasattr(mod, "CaptureKeyHook")
     assert not hasattr(plugin, "inject_capture_keys")
-    assert hasattr(plugin, "apply_request_stabilization")
+    assert hasattr(plugin, "apply_request_stabilization") and hasattr(plugin, "stab_summary")
+    # 3.2: the hot path must not ask Java per frame, and the camera report must name physical modules
+    src = open(PLUGIN, encoding="utf-8").read()
+    for needle in ("NO_PLAN", "STAB_RECHECK", "getPhysicalCameraCharacteristics",
+                   '"physical=" + (",".join(physical) if physical else "none")', "camera ids: "):
+        assert needle in src, needle
     assert plugin.absent == ()
-    assert any("version 3.1" in line for line in plugin.journal)
+    assert any("version 3.2" in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
