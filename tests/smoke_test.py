@@ -147,7 +147,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "2.0"
+    assert mod.__version__ == "2.1"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -162,7 +162,7 @@ def main():
         "front_no_stab": False,
         "force_stab": True,
         "ois": True,
-        "req_stab": True,
+        "rear_no_60": False,
         "tele_stop": False,
         "uw_720p": False,
         "dual_force": False,
@@ -204,26 +204,6 @@ def main():
     assert plugin.stab_over_dual() is False
     plugin.settings = {}
 
-    # capture-request keys: nothing injected while no round camera is being bound
-    plugin.clear_state()
-    plugin.req_off = False
-    assert plugin.inject_capture_keys(FakeParam(1, 2)) is None
-    assert plugin.journal == []
-    plugin.settings = {"req_stab": False, "force_stab": True}
-    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
-    assert plugin.inject_capture_keys(FakeParam(1, 2)) is None
-    assert plugin.journal == []  # the switch turns the request path off
-    plugin.settings = {}
-    plugin.clear_state()
-    # the request window stays open while the round camera is open (requests are built later),
-    # but the number of writes per camera open is capped
-    assert mod.REQUEST_KEY_TRIES == 6
-    plugin.key_tries = mod.REQUEST_KEY_TRIES
-    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
-    plugin.inject_capture_keys(FakeParam(1, 2))
-    assert any("is the limit" in line for line in plugin.journal)
-    plugin.clear_state()
-
     # watchdog / sweep paths with no camera open
     assert plugin.defer_sweep() is False
     assert plugin.get_setting("uw_720p", False) is False
@@ -262,10 +242,12 @@ def main():
     assert "isRoundDualAvailable" in names
     assert "getCameraStabilization" in names
     # the capture-request hook is the last resort: Camera2Interop is stripped from the build
-    assert ("android.hardware.camera2.CaptureRequest$Builder", "set", 2) in registered
-    assert mod.CAPTURE_BUILDER == "android.hardware.camera2.CaptureRequest$Builder"
+    # writing camera request keys crashed the Vivo HAL twice: the hook must be gone for good
+    assert ("android.hardware.camera2.CaptureRequest$Builder", "set", 2) not in registered
+    assert not hasattr(mod, "CaptureKeyHook")
+    assert not hasattr(plugin, "inject_capture_keys")
     assert plugin.absent == ()
-    assert any("version 2.0" in line for line in plugin.journal)
+    assert any("version 2.1" in line for line in plugin.journal)
     assert any("stabilization forced (CameraX native" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
@@ -281,14 +263,6 @@ def main():
 
     # with no camera identified nothing is written to the frame config
     plugin.settings = {}
-    plugin.clear_state()
-    # the request window stays open while the round camera is open (requests are built later),
-    # but the number of writes per camera open is capped
-    assert mod.REQUEST_KEY_TRIES == 6
-    plugin.key_tries = mod.REQUEST_KEY_TRIES
-    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
-    plugin.inject_capture_keys(FakeParam(1, 2))
-    assert any("is the limit" in line for line in plugin.journal)
     plugin.clear_state()
     plugin.inject_stabilization(_Any())
     assert any("camera is not identified" in line for line in plugin.journal)
