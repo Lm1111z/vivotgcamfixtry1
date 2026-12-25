@@ -171,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.11"
+    assert mod.__version__ == "3.12"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -433,6 +433,177 @@ def main():
     # и снимается, когда камера закрылась сама
     plugin.settings["probe_live"] = 0
     plugin.probe_ref, plugin.lens_probe_state, plugin.probe_blocked = None, None, False
+    # 3.12: журнал 3.11 убил readout нашей же ошибкой — CaptureRequest$Key ушёл в CaptureResult.get().
+    # Ключи теперь проверяются по семейству, а недостающий собирается самим Key(name, type).
+    class _Key:
+        def __init__(self, family, tag):
+            self.family, self.tag = family, tag
+
+        def getClass(self):
+            return self
+
+        def getName(self):
+            return "android.hardware.camera2." + self.family
+
+        def __str__(self):
+            return "key:" + self.tag
+
+    assert mod.key_family(_Key("CaptureRequest$Key", "x")) == "request"
+    assert mod.key_family(_Key("CaptureResult$Key", "x")) == "result"
+    assert mod.key_family(None) == "unknown"
+
+    saved_static, saved_new, saved_class = mod.static_field, mod.new_instance, mod.java_class
+    mod.java_class = lambda name: _Key("Class", name)      # в тесте нет ни Java, ни Class.forName
+    mod.static_field = lambda cls_name, name: _Key("CaptureRequest$Key", name)   # чужое семейство
+    built = []
+    mod.new_instance = lambda cls_name, tag, klass: built.append(tag) or _Key("CaptureResult$Key", tag)
+    made = mod.result_key("CONTROL_ZOOM_RATIO", mod.META_ZOOM_RATIO, "java.lang.Float")
+    assert made is not None and made.family == "CaptureResult$Key"
+    assert mod.META_ZOOM_RATIO in built, built          # собран собственный ключ, чужой не отдали
+    mod.static_field = lambda cls_name, name: _Key("CaptureResult$Key", name)
+    built = []
+    got = mod.result_key("LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID", mod.META_ACTIVE_ID,
+                         "java.lang.String")
+    assert got.tag == "LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID" and built == []
+    mod.static_field, mod.new_instance, mod.java_class = saved_static, saved_new, saved_class
+
+    # отказ одного ключа не имеет права заглушить другой: крат падает, модуль живёт
+    plugin.clear_state()
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.probe_ref, plugin.key_names_done = "ref", True
+    plugin.key_lens, plugin.key_ratio, plugin.key_ask, plugin.key_crop = (
+        _Key("CaptureResult$Key", "id"), _Key("CaptureResult$Key", "zoom"),
+        _Key("CaptureRequest$Key", "zoom"), None)
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.lift_step, plugin.lift_locked, plugin.lift_maxed, plugin.lift_stuck = 0, False, False, 0
+    plugin.lens_last, plugin.lens_range, plugin.lens_seen, plugin.lens_named = None, {}, 0, 0
+
+    class _BadResult:
+        def get(self, key):
+            if key.tag == "id":
+                return "3"
+            raise TypeError("Cannot convert CaptureRequest$Key object to "
+                            "android.hardware.camera2.CaptureResult$Key")
+
+    class _GoodRequest:
+        def get(self, key):
+            return 3.33
+
+    plugin.journal = []
+    plugin.observe_capture_result(_BadResult(), _GoodRequest())
+    assert plugin.probe_ref == "ref", plugin.probe_ref          # подписка жива
+    assert plugin.lens_named == 1 and plugin.lens_seen == 1
+    assert any("the HAL streams module 3" in line for line in plugin.journal), plugin.journal
+    assert any("found the switch point" in line for line in plugin.journal), plugin.journal
+    assert any("read from the request" in line for line in plugin.journal), plugin.journal
+
+    # а вот если не читается сам id модуля — readout глушится, и это правда
+    plugin.probe_ref, plugin.key_lens = "ref", _Key("CaptureResult$Key", "id")
+    plugin.journal = []
+
+    class _Blind:
+        def get(self, key):
+            raise TypeError("nope")
+
+    plugin.observe_capture_result(_Blind(), _GoodRequest())
+    assert plugin.probe_ref is False
+    assert any("do not carry the sub-camera id" in line for line in plugin.journal), plugin.journal
+    plugin.clear_state()
+
+    # чем закончилась слепота — двумя разными строками, а не одной общей
+    plugin.probe_ref = "ref"
+    plugin.lens_seen, plugin.lens_named = 0, 0
+    plugin.journal = []
+    plugin.lens_blind_note()
+    assert any("no capture result reached the plugin" in line
+               for line in plugin.journal), plugin.journal
+    plugin.lens_seen, plugin.lens_named = 14, 0
+    plugin.journal = []
+    plugin.lens_blind_note()
+    assert any("14 capture results were read — none of them named a sub-camera" in line
+               for line in plugin.journal), plugin.journal
+    plugin.lens_seen, plugin.lens_named = 14, 3
+    plugin.journal = []
+    plugin.lens_blind_note()
+    assert plugin.journal == []
+    plugin.clear_state()
+
+    # перечень тегов — один раз, и он отвечает, виноваты мы или HAL
+    plugin.probe_ref, plugin.key_names_done = "ref", False
+    plugin.journal = []
+
+    class _Tag:
+        def __init__(self, name):
+            self.name = name
+
+        def getName(self):
+            return self.name
+
+    class _Tags:
+        def __init__(self, tags):
+            self.tags = tags
+
+        def getKeys(self):
+            return self.tags
+
+        def get(self, key):
+            return None
+
+    plugin.probe_key_names(_Tags([_Tag(mod.META_ACTIVE_ID), _Tag(mod.META_ZOOM_RATIO),
+                                  _Tag("android.noise.frame")]))
+    assert plugin.key_names_done is True
+    line = plugin.journal[-1]
+    assert "the result carries 3 tags" in line and "activePhysicalId" in line, line
+    assert "zoomRatio" in line, line
+    plugin.journal = []
+    plugin.key_names_done = False
+    plugin.probe_key_names(_Tags([_Tag("android.noise.frame")]))
+    assert any("none of activePhysicalId" in line for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.key_names_done = False
+
+    class _NoKeys:
+        def getKeys(self):
+            raise TypeError("getKeys is not here")
+
+    plugin.probe_key_names(_NoKeys())
+    assert any("cannot list its own tags" in line for line in plugin.journal), plugin.journal
+    plugin.clear_state()
+
+    # кроп: второй признак, независимый от id модуля
+    plugin.probe_ref, plugin.key_names_done = "ref", True
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.key_lens, plugin.key_ratio, plugin.key_ask = _Key("CaptureResult$Key", "id"), None, None
+    plugin.key_crop = _Key("CaptureResult$Key", "crop")
+
+    class _Rect:
+        def __init__(self, w, h):
+            self.w, self.h = w, h
+
+        def width(self):
+            return self.w
+
+        def height(self):
+            return self.h
+
+    class _CropResult:
+        def __init__(self, rect, module="2"):
+            self.rect, self.module = rect, module
+
+        def get(self, key):
+            return self.rect if key.tag == "crop" else self.module
+
+    plugin.journal = []
+    plugin.observe_capture_result(_CropResult(_Rect(4096, 3072), "2"))
+    assert any("cropped to 4096x3072" in line and "widest crop of this session" in line
+               for line in plugin.journal), plugin.journal
+    plugin.observe_capture_result(_CropResult(_Rect(1365, 1024), "2"))
+    assert any("cropped to 1365x1024, 11% of the widest crop in this session" in line
+               for line in plugin.journal), plugin.journal
+    plugin.observe_capture_result(_CropResult(_Rect(1365, 1024), "2"))   # без изменений — без строки
+    assert len([x for x in plugin.journal if "cropped to" in x]) == 2, plugin.journal
+    plugin.clear_state()
+
     # 3.11 страховка: прошлый запуск оставил открытую камеру -> в этом запуске не подписываемся
     plugin.settings["probe_live"] = mod.now()
     plugin.journal = []
@@ -995,6 +1166,10 @@ def main():
                "the lift switch is on", "toggle_lens_probe", "LIFT_LADDER", "def lift_step_up",
                "the plugin tries", "not what picks the lens here", "found the switch point",
                "probe_live", "previous run left an open camera", "callback class",
+               "def key_family", "def result_key", "android.logicalMultiCamera.activePhysicalId",
+               "android.control.zoomRatio", "android.scaler.cropRegion", "CaptureResult$Key",
+               "cannot list its own tags", "none of them named a sub-camera",
+               "no capture result reached the plugin", "cropped to", "read from the request",
                "def observe_zoom", "def maybe_refresh_reach",
                "def zoom_gate", "def lifted_zoom", "def arm_lens_probe", "def zoom_summary",
                "com.exteragram.messenger.camera.CameraLensSwitcher",
@@ -1036,7 +1211,7 @@ def main():
     mod.static_field = saved_field
     plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.11" in line for line in plugin.journal)
+    assert any("version 3.12" in line for line in plugin.journal)
     # 3.9: the report names the installed app version — that is what 3.8 misread as R8 renaming
     assert any("app version unknown" in line or "app " in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
