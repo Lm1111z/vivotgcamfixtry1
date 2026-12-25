@@ -151,7 +151,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.0"
+    assert mod.__version__ == "3.1"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -217,10 +217,13 @@ def main():
     assert plugin.lens_stops(None) is None
     # tele_stop off -> native stops are kept, but they are written to the journal
     assert plugin.lens_stops([1.0, 4.29], "0") is None
-    assert any("zoom stops" in line and "1×, 4.29×" in line for line in plugin.journal)
+    assert any("zoom stops" in line and "1× (main), 4.29× (telephoto)" in line for line in plugin.journal)
     # tele_stop on -> the Pixel 4.29x -> 5x rewrite
     plugin.settings = {"tele_stop": True}
     assert plugin.lens_stops([1.0, 4.29], "0") == [1.0, 5.0]
+    # the Vivo X300 truth: 0.65× is the ultrawide, 3× is the periscope, there is no 6× module
+    assert plugin.lens_name(0.65) == "ultrawide" and plugin.lens_name(1.0) == "main"
+    assert plugin.lens_name(3.0) == "telephoto" and plugin.lens_name(6.0) == "telephoto crop"
     plugin.settings = {}
 
     # with the rear forced to 30 fps the encoder must not be pushed to 60 (double frames in the file)
@@ -266,12 +269,13 @@ def main():
         "optical stabilization on, electronic off (same as the app's Camera2 path)")
     plugin.apply_request_stabilization(b)
     assert [k for k, _v in b.written] == ["ois-key", "stab-key"]
-    assert plugin.stab_written is True and plugin.stab_sets == 2 and plugin.stab_fail is False
+    assert plugin.stab_written is True and plugin.stab_sets == 1 and plugin.stab_fail is False
+    assert any("keys in capture request #1" in line for line in plugin.journal)
     assert any("written as int, the request holds" in line for line in plugin.journal)
     assert any("optical stabilization on, electronic off" in line for line in plugin.journal)
     # every later request gets the keys too: CameraX rebuilds the capture request
     plugin.apply_request_stabilization(b)
-    assert plugin.stab_sets == 4 and len([line for line in plugin.journal
+    assert plugin.stab_sets == 2 and len([line for line in plugin.journal
                                           if "optical stabilization on, electronic off" in line]) == 1
 
     # the front camera stays with CameraX unless front_stab_keys is turned on
@@ -286,6 +290,7 @@ def main():
     plugin.settings = {"front_stab_keys": True}
     plugin.apply_request_stabilization(b2)
     assert [k for k, _v in b2.written] == ["stab-key"] and plugin.stab_sets == 1
+    assert any("keys in capture request #1" in line for line in plugin.journal)
     assert any("electronic stabilization on" in line for line in plugin.journal)
     plugin.settings = {}
     mod.is_front = lambda session: False
@@ -341,7 +346,7 @@ def main():
     assert not hasattr(plugin, "inject_capture_keys")
     assert hasattr(plugin, "apply_request_stabilization")
     assert plugin.absent == ()
-    assert any("version 3.0" in line for line in plugin.journal)
+    assert any("version 3.1" in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
