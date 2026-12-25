@@ -1,5 +1,23 @@
 # Изменения
 
+## 1.9 — узкая область впрыска ключей (после вылета в 1.8)
+
+1.8 вылетел на фронталке. Причина — широкий перехват `CaptureRequest.Builder.set`: фронталка
+не переваривает стабилизацию, дописанную в запрос.
+
+- **Только тыл**: `inject_capture_keys()` выходит сразу, если сессия фронтальная
+  (`stabilization: front camera keeps the CameraX path, no request keys`).
+- **Только при сборке превью**: `if not self.ctx: return` (в записи не вмешиваемся).
+- **Лимит `REQUEST_KEY_TRIES = 6`** `set`-вызовов на одно открытие камеры.
+- **Самовыключение** `req_off`: если в `bind_end` камера не открылась, а ключи впрыскивались —
+  путь выключается до перезагрузки плагина (`the camera did not open with the request keys`).
+- **`put_request_key()`**: каждая запись ключа в отдельном `try` — отказ камеры пишется строкой
+  `the rear camera refused <ключ> (...)` и не рвёт впрыск.
+- **Новый тумблер `req_stab`** («EIS ключами запроса камеры», по умолчанию вкл).
+- Журнал: `stabilization path: capture request keys, rear only (Camera2Interop is stripped from this build)`.
+- Смоук-тест: без открытого кружка и при `req_stab = false` впрыска нет.
+- Версия 1.9.
+
 ## 1.8 — стабилизация напрямую в запросе камеры
 
 Лог 1.7: `stabilization: the app asked for it on the rear camera` — приложение просит, HAL игнорирует;
