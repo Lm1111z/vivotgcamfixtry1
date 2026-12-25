@@ -102,6 +102,10 @@ def jint(v):
     return int(v)
 
 
+class ClassCastException(Exception):
+    """Stand-in for the camera rejecting a Long where an Integer is required."""
+
+
 class FakeParam:
     """Stand-in for Chaquopy's hooked-method parameter object."""
 
@@ -147,7 +151,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "2.4"
+    assert mod.__version__ == "2.5"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -239,14 +243,43 @@ def main():
             self.written = []
         def set(self, key, value):
             self.written.append((key, value))
+        def get(self, key):
+            return self.written[-1][1]
     b = _Builder()
     assert plugin.apply_request_stabilization(b) is None
     assert b.written == [] and plugin.journal == []
-    # ...and never twice for the same camera open
-    plugin.stab_written = True
+    # a refused write stops further attempts (no hammering on the hot path)
     plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.stab_fail = True
     assert plugin.apply_request_stabilization(b) is None
     assert b.written == []
+    plugin.stab_fail = False
+    # with the rear camera identified, both keys go in and the journal proves the value type
+    orig = mod.is_front, plugin.session, plugin.camera_characteristics, plugin.request_stab_plan
+    mod.is_front = lambda session: False
+    plugin.session = lambda: _Any()
+    plugin.camera_characteristics = lambda: _Any()
+    plugin.request_stab_plan = lambda chars: (
+        [("ois-key", 1, "optical stabilization on"), ("stab-key", 0, "electronic stabilization off")],
+        "optical stabilization on, electronic off (same as the app's Camera2 path)")
+    plugin.apply_request_stabilization(b)
+    assert [k for k, _v in b.written] == ["ois-key", "stab-key"]
+    assert plugin.stab_written is True and plugin.stab_sets == 2 and plugin.stab_fail is False
+    assert any("written as int, the request holds" in line for line in plugin.journal)
+    assert any("optical stabilization on, electronic off" in line for line in plugin.journal)
+    # every later request gets the keys too: CameraX rebuilds the capture request
+    plugin.apply_request_stabilization(b)
+    assert plugin.stab_sets == 4 and len([line for line in plugin.journal
+                                          if "optical stabilization on, electronic off" in line]) == 1
+    # a refusal (Chaquopy boxed the value as Long, camera said no) is logged and not retried
+    class _Reject(_Builder):
+        def set(self, key, value):
+            raise ClassCastException("java.lang.Long cannot be cast to java.lang.Integer")
+    plugin.stab_written, plugin.stab_fail, plugin.stab_sets = False, False, 0
+    plugin.apply_request_stabilization(_Reject())
+    assert plugin.stab_fail is True
+    assert any("refused optical stabilization on" in line for line in plugin.journal)
+    mod.is_front, plugin.session, plugin.camera_characteristics, plugin.request_stab_plan = orig
     plugin.clear_state()
 
     # journal keeps its shape and is capped
@@ -283,7 +316,7 @@ def main():
     assert not hasattr(plugin, "inject_capture_keys")
     assert hasattr(plugin, "apply_request_stabilization")
     assert plugin.absent == ()
-    assert any("version 2.4" in line for line in plugin.journal)
+    assert any("version 2.5" in line for line in plugin.journal)
     assert any("request keys written by the plugin" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)

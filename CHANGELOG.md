@@ -1,5 +1,19 @@
 # Изменения
 
+## 2.5 — значения упаковываются в java.lang.Integer
+
+Хук 2.4 подключился (`hooks 12 of 12`), но камера отвергла оба ключа:
+`java.lang.Long cannot be cast to java.lang.Integer` — Python int через SDK пришёл как `Long`,
+а `CaptureKey<T>` сериализует значение по его фактическому классу.
+
+- `boxed()` переписан: пробует `Integer.valueOf`, конструктор `Integer`, рефлексию, и оставляет
+  тот вариант, у которого `getClass().getName()` действительно `java.lang.Integer` (кэш способа).
+- После записи значение читается обратно из билдера и попадает в журнал:
+  `stabilization: <что> written as <класс>, the request holds <класс>` — видно и упаковку, и результат.
+- Ключи пишутся в каждый `createCaptureRequest` этого открытия камеры (CameraX пересобирает запрос),
+  с счётчиком `the keys went into N capture requests`; при отказе попытки прекращаются (`stab_fail`).
+- Версия 2.5.
+
 ## 2.4 — хук createCaptureRequest доходит до реализации
 
 В журнале 2.3: `hooks 11 of 12, missing: createCaptureRequest` — ключи ни разу не записались.
