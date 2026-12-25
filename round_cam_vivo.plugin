@@ -19,7 +19,7 @@ __description__ = (
     "open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "1.4"
+__version__ = "1.5"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -185,7 +185,7 @@ def jnum(v) -> int:
 
 def sdk_int() -> int:
     try:
-        return jnum(jclass("android.os.Build$VERSION").SDK_INT)
+        return jnum(static_field("android.os.Build$VERSION", "SDK_INT"))
     except Exception:
         return 0
 
@@ -209,35 +209,112 @@ def int_list(value) -> list:
     return [jnum(v) for v in java_items(value)]
 
 
+_static_cache = {}
+
+
+def static_field(cls_name, field_name):
+    """Статическое поле Java-класса.
+
+    Class.forName(...) (наша java_class) отдаёт java.lang.Class без статиков — на этом
+    падала 1.4 («'Class' object has no attribute 'LENS_FACING'»). Поэтому читаем через
+    рефлексию: Field.get(null)."""
+    key = (cls_name, field_name)
+    field = _static_cache.get(key)
+    if field is None:
+        cls = java_class(cls_name)
+        try:
+            field = cls.getDeclaredField(field_name)
+        except Exception:
+            field = cls.getField(field_name)
+        field.setAccessible(True)
+        _static_cache[key] = field
+    return field.get(None)
+
+
+def static_call(cls_name, method_name, *args):
+    """Статический метод Java-класса: ищем по имени и числу аргументов, зовём без объекта."""
+    cls = java_class(cls_name)
+    method = None
+    try:
+        for candidate in cls.getDeclaredMethods():
+            if candidate.getName() == method_name and candidate.getParameterCount() == len(args):
+                method = candidate
+                break
+    except Exception:
+        method = None
+    if method is None:
+        for candidate in cls.getMethods():
+            if candidate.getName() == method_name and candidate.getParameterCount() == len(args):
+                method = candidate
+                break
+    if method is None:
+        raise AttributeError(f"{cls_name}.{method_name}/{len(args)}")
+    method.setAccessible(True)
+    try:
+        return method.invoke(None, *args)
+    except TypeError:
+        return method.invoke(None, jarray(jclass("java.lang.Object"))(list(args)))
+
+
+def new_instance(cls_name, *args):
+    """Новый объект: конструктор по типу аргументов, иначе по их числу."""
+    cls = java_class(cls_name)
+    ctor = None
+    try:
+        ctor = cls.getDeclaredConstructor(*[arg.getClass() for arg in args])
+    except Exception:
+        ctor = None
+    if ctor is None:
+        try:
+            for candidate in cls.getDeclaredConstructors():
+                if candidate.getParameterCount() == len(args):
+                    ctor = candidate
+                    break
+        except Exception:
+            ctor = None
+    if ctor is None:
+        return cls(*args)
+    ctor.setAccessible(True)
+    return ctor.newInstance(*args)
+
+
 def boxed(value):
     """int для setCaptureRequestOption(Key<T>, T): параметр объявлен как Object."""
     try:
-        return jclass("java.lang.Integer").valueOf(jnum(value))
+        return jclass("java.lang.Integer").valueOf(jint(value))
     except Exception:
-        return jint(jnum(value))
+        try:
+            return new_instance("java.lang.Integer", jint(value))
+        except Exception:
+            return jint(value)
 
 
 def camera2_extender(builder):
     """Camera2Interop.Extender поверх билдера CameraX: даёт доступ к ключам Camera2."""
     try:
-        extender = java_class(CAMERA2_INTEROP)
-    except Exception:
-        return None
-    try:
-        return extender(builder)
-    except Exception:
-        pass
-    try:
-        ctor = extender.getDeclaredConstructor(java_class(EXTENDABLE_BUILDER))
-        ctor.setAccessible(True)
-        return ctor.newInstance(builder)
+        return new_instance(CAMERA2_INTEROP, builder)
     except Exception:
         return None
 
 
 def set_request_option(extender, key, value) -> bool:
+    """Extender.setCaptureRequestOption(Key, T): T стирается в Object, поэтому пробуем
+    и прямой вызов, и через рефлексию — Chaquopy не всегда находит обобщённый метод."""
     try:
         extender.setCaptureRequestOption(key, boxed(value))
+        return True
+    except Exception:
+        pass
+    try:
+        method = None
+        for candidate in extender.getClass().getMethods():
+            if candidate.getName() == "setCaptureRequestOption" and candidate.getParameterCount() == 2:
+                method = candidate
+                break
+        if method is None:
+            return False
+        method.setAccessible(True)
+        method.invoke(extender, key, boxed(value))
         return True
     except Exception:
         return False
@@ -381,7 +458,12 @@ class LensStopsHook(MethodHook):
 
     def after_hooked_method(self, param):
         try:
-            res = self.plugin.lens_stops(param.getResult())
+            cam_id = None
+            try:
+                cam_id = param.args[1]
+            except Exception:
+                pass
+            res = self.plugin.lens_stops(param.getResult(), cam_id)
             if res is not None:
                 param.setResult(res)
         except Exception as e:
@@ -493,6 +575,7 @@ class RoundCamVivoPlugin(BasePlugin):
                      + ("rewritten for Pixel" if self.get_setting("tele_stop", False) else "native"))
         self.log_msg("camera type: " + self.camera_type_name()
                      + " (the plugin works with Camera X only)")
+        self.log_msg("app stabilization setting: " + self.app_stabilization())
         for line in self.camera_report().split(" | "):
             self.log_msg(line)
         self.add_log_menu_item()
@@ -553,6 +636,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.clear_state()
         _class_cache.clear()
         _field_cache.clear()
+        _static_cache.clear()
 
     # ---------- настройки ----------
     def dual_force(self) -> bool:
@@ -652,64 +736,94 @@ class RoundCamVivoPlugin(BasePlugin):
             return []
 
     # ---------- сведения о камерах (для журнала и для правки телевика) ----------
+    def app_stabilization(self) -> str:
+        """Что стоит в настройках приложения («Стабилизация» в разделе камеры)."""
+        try:
+            return "on" if jbool(self.config_call("getCameraStabilization")) else "off"
+        except Exception as e:
+            return f"unknown ({e})"
+
+    def config_call(self, method_name):
+        """Статический геттер ExteraConfig: сначала через jclass(), потом через рефлексию."""
+        try:
+            return getattr(jclass(CONFIG), method_name)()
+        except Exception:
+            return static_call(CONFIG, method_name)
+
     def camera_type_name(self) -> str:
         """Какой тип камеры выбран в приложении: CAMERA_X, CAMERA_2 и т. д."""
         try:
-            return str(jclass(CONFIG).getCameraType().name())
+            return str(self.config_call("getCameraType").name())
         except Exception:
             return "unknown"
 
     def camera_report(self) -> str:
-        """Строки о каждой камере телефона: линза, объективы, зум, стабилизация, физические id."""
+        """Строки о каждой камере телефона: линза, объективы, зум, стабилизация, физические id.
+
+        По этим данным считается место кнопки телевика: фокусные расстояния модулей и
+        диапазон зума (CONTROL_ZOOM_RATIO_RANGE)."""
         lines = []
         try:
             manager = app_context().getSystemService("camera")
-            chars_cls = java_class(CAMERA_CHARS)
             for cam_id in java_items(manager.getCameraIdList()):
                 try:
-                    chars = manager.getCameraCharacteristics(cam_id)
-                    parts = []
-                    facing = jnum(chars.get(chars_cls.LENS_FACING))
-                    parts.append("front" if facing == LENS_FACING_FRONT else "back")
-                    focals = [round(float(f), 2)
-                              for f in java_items(chars.get(chars_cls.LENS_INFO_AVAILABLE_FOCAL_LENGTHS))]
-                    if focals:
-                        parts.append("focal=" + "/".join(f"{f:g}" for f in focals))
-                    try:
-                        ratio = chars.get(chars_cls.CONTROL_ZOOM_RATIO_RANGE)
-                        parts.append(f"zoom={float(ratio.getLower()):.2f}-{float(ratio.getUpper()):.1f}x")
-                    except Exception:
-                        pass
-                    modes = int_list(chars.get(chars_cls.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES))
-                    parts.append("video_stab=" + ("on" if STAB_ON in modes else "-")
-                                 + ("/preview" if STAB_PREVIEW in modes else ""))
-                    ois = int_list(chars.get(chars_cls.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION))
-                    parts.append("ois=" + ("on" if OPTICAL_ON in ois else "-"))
-                    try:
-                        physical = [str(pid) for pid in java_items(chars.getPhysicalCameraIds())]
-                        if physical:
-                            parts.append("physical=" + ",".join(physical))
-                    except Exception:
-                        pass
-                    parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
-                    lines.append(f"camera {cam_id}: " + ", ".join(parts))
+                    lines.append(self.camera_line(manager, cam_id))
                 except Exception as e:
                     lines.append(f"camera {cam_id}: {e}")
         except Exception as e:
             lines.append(f"cameras: {e}")
         return " | ".join(lines) if lines else "cameras: not available"
 
+    def camera_line(self, manager, cam_id) -> str:
+        chars = manager.getCameraCharacteristics(cam_id)
+        physical = []
+        try:
+            physical = [str(pid) for pid in java_items(chars.getPhysicalCameraIds())]
+        except Exception:
+            pass
+        parts = []
+        facing = jnum(chars.get(static_field(CAMERA_CHARS, "LENS_FACING")))
+        parts.append("front" if facing == LENS_FACING_FRONT else "back")
+        focals = [float(v) for v in java_items(
+            chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_FOCAL_LENGTHS")))]
+        if focals:
+            parts.append("focal=" + "/".join(f"{v:g}" for v in focals) + "mm")
+        apertures = [float(v) for v in java_items(
+            chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_APERTURES")))]
+        if apertures:
+            parts.append("aperture=f/" + "/".join(f"{v:g}" for v in apertures))
+        try:
+            ratio = chars.get(static_field(CAMERA_CHARS, "CONTROL_ZOOM_RATIO_RANGE"))
+            parts.append(f"zoom={float(ratio.getLower()):.2f}-{float(ratio.getUpper()):.1f}x")
+        except Exception:
+            pass
+        try:
+            digital = chars.get(static_field(CAMERA_CHARS, "SCALER_AVAILABLE_MAX_DIGITAL_ZOOM"))
+            parts.append(f"max_digital={float(digital):.0f}x")
+        except Exception:
+            pass
+        modes = int_list(chars.get(static_field(CAMERA_CHARS, "CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES")))
+        parts.append("video_stab=" + ("on" if STAB_ON in modes else "-")
+                     + ("/preview" if STAB_PREVIEW in modes else ""))
+        ois = int_list(chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
+        parts.append("ois=" + ("on" if OPTICAL_ON in ois else "-"))
+        if physical:
+            parts.append("physical=" + ",".join(physical))
+        parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
+        return f"camera {cam_id}: " + ", ".join(parts)
+
     def stab_key_available(self, chars) -> bool:
         try:
             keys = chars.getAvailableCaptureRequestKeys()
-            return keys is not None and keys.contains(java_class(CAPTURE_REQUEST).CONTROL_VIDEO_STABILIZATION_MODE)
+            return keys is not None and keys.contains(static_field(CAPTURE_REQUEST, "CONTROL_VIDEO_STABILIZATION_MODE"))
         except Exception:
             return False
 
     def copy_camera_report(self):
         """Копирует сведения о камерах: линза, объективы, зум, стабилизация."""
         try:
-            phone = f"{jclass('android.os.Build').MODEL}, Android {jclass('android.os.Build$VERSION').RELEASE}"
+            phone = (f"{static_field('android.os.Build', 'MODEL')}, "
+                     f"Android {static_field('android.os.Build$VERSION', 'RELEASE')}")
         except Exception:
             phone = "unknown phone"
         report = (f"{__id__} {__version__}, {phone}\n"
@@ -736,7 +850,8 @@ class RoundCamVivoPlugin(BasePlugin):
 
     def copy_journal(self):
         try:
-            phone = f"{jclass('android.os.Build').MODEL}, Android {jclass('android.os.Build$VERSION').RELEASE}"
+            phone = (f"{static_field('android.os.Build', 'MODEL')}, "
+                     f"Android {static_field('android.os.Build$VERSION', 'RELEASE')}")
         except Exception:
             phone = "unknown phone"
         copy_to_clipboard(f"{__id__} {__version__}, {phone}\n" + "\n".join(self.journal))
@@ -778,7 +893,7 @@ class RoundCamVivoPlugin(BasePlugin):
         info = self.preview_camera_info()
         if info is not None:
             try:
-                cam_id = getattr(java_class(CAMERA2_INFO), "from")(info).getCameraId()
+                cam_id = static_call(CAMERA2_INFO, "from", info).getCameraId()
                 return self.characteristics_of(cam_id)
             except Exception as e:
                 self.log_once("chars-id", f"camera id: {e}")
@@ -791,7 +906,7 @@ class RoundCamVivoPlugin(BasePlugin):
             first = None
             for cam_id in java_items(app_context().getSystemService("camera").getCameraIdList()):
                 chars = self.characteristics_of(cam_id)
-                if jnum(chars.get(java_class(CAMERA_CHARS).LENS_FACING)) != facing:
+                if jnum(chars.get(static_field(CAMERA_CHARS, "LENS_FACING"))) != facing:
                     continue
                 if first is None:
                     first = chars
@@ -805,11 +920,11 @@ class RoundCamVivoPlugin(BasePlugin):
     def stab_mode(self, chars):
         """(значение, имя) режима стабилизации для этой камеры или None, если она её не умеет."""
         try:
-            key = java_class(CAPTURE_REQUEST).CONTROL_VIDEO_STABILIZATION_MODE
+            key = static_field(CAPTURE_REQUEST, "CONTROL_VIDEO_STABILIZATION_MODE")
             keys = chars.getAvailableCaptureRequestKeys()
             if keys is None or not keys.contains(key):
                 return None
-            modes = int_list(chars.get(java_class(CAMERA_CHARS).CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES))
+            modes = int_list(chars.get(static_field(CAMERA_CHARS, "CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES")))
             if sdk_int() >= SDK_TIRAMISU and STAB_PREVIEW in modes:
                 return STAB_PREVIEW, "PREVIEW_STABILIZATION"
             if STAB_ON in modes:
@@ -822,11 +937,11 @@ class RoundCamVivoPlugin(BasePlugin):
         if not self.get_setting("ois", True):
             return False
         try:
-            key = java_class(CAPTURE_REQUEST).LENS_OPTICAL_STABILIZATION_MODE
+            key = static_field(CAPTURE_REQUEST, "LENS_OPTICAL_STABILIZATION_MODE")
             keys = chars.getAvailableCaptureRequestKeys()
             if keys is None or not keys.contains(key):
                 return False
-            available = int_list(chars.get(java_class(CAMERA_CHARS).LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION))
+            available = int_list(chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
             if OPTICAL_ON not in available:
                 return False
             return set_request_option(extender, key, OPTICAL_ON)
@@ -842,7 +957,7 @@ class RoundCamVivoPlugin(BasePlugin):
             if chars is None:
                 self.log_once("stab-cam", "stabilization: camera is not identified, left as the app set it")
                 return
-            facing = "front" if jnum(chars.get(java_class(CAMERA_CHARS).LENS_FACING)) == LENS_FACING_FRONT else "rear"
+            facing = "front" if jnum(chars.get(static_field(CAMERA_CHARS, "LENS_FACING"))) == LENS_FACING_FRONT else "rear"
             if facing == "front" and self.get_setting("front_no_stab", False):
                 self.log_once("stab-front-off", "stabilization: off on the front camera (plugin setting)")
                 return
@@ -856,7 +971,7 @@ class RoundCamVivoPlugin(BasePlugin):
                 self.log_once("stab-interop", "stabilization: Camera2Interop is not available, left as is")
                 return
             value, name = mode
-            if not set_request_option(extender, java_class(CAPTURE_REQUEST).CONTROL_VIDEO_STABILIZATION_MODE, value):
+            if not set_request_option(extender, static_field(CAPTURE_REQUEST, "CONTROL_VIDEO_STABILIZATION_MODE"), value):
                 self.log_once(f"stab-fail-{facing}", f"stabilization: {facing} camera, the app refused the option")
                 return
             optical = self.apply_optical(chars, extender)
@@ -904,7 +1019,7 @@ class RoundCamVivoPlugin(BasePlugin):
         if pick is None:
             self.log_once("sizes-none", "no 1280×720 at 60 FPS, frame size left as is")
             return None
-        res = jclass("java.util.ArrayList")(sizes)
+        res = new_instance("java.util.ArrayList", sizes)
         res.remove(pick)
         res.add(jint(0), pick)
         if self.ctx:
@@ -917,19 +1032,31 @@ class RoundCamVivoPlugin(BasePlugin):
         if not self.get_setting("front_no_60", True) or jbool(get_field(view, "useCamera2")):
             return None
         s = get_field(view, "cameraXSession")
-        if s is None or is_dual(s) or not jbool(jclass(CONFIG).getExtendedFramesPerSecond()):
+        if s is None or is_dual(s) or not jbool(self.config_call("getExtendedFramesPerSecond")):
             return None
         if jnum(get_field(s, "recordingFrameRate")) >= 60:
             return None
         self.log_msg("recording at 60 fps: it started on the front camera (30 fps), the rear one will run at 60")
         return 60
 
-    def lens_stops(self, ratios):
-        """Телевик Pixel 11 Pro по углу обзора 4,29×, и кнопка встаёт туда же, а включается он с 5×.
-        Кнопки дороже 1,5× переносим на ближайший целый зум вверх."""
-        if ratios is None or not self.get_setting("tele_stop", False):
+    def lens_stops(self, ratios, cam_id=None):
+        """Зум-стопы, по которым приложение ставит кнопки модулей (ширик/основная/телевик).
+
+        Родные стопы всегда пишем в журнал: по ним видно, есть ли вообще кнопка телевика
+        и на каком зуме она стоит. Переписываем их только по тумблеру tele_stop
+        (это хак для Pixel 11 Pro: его телевик по углу обзора 4,29×, а включается с 5×)."""
+        vals = []
+        try:
+            if ratios is not None:
+                vals = [float(r) for r in ratios]
+        except Exception:
+            vals = []
+        if vals:
+            where = f" (camera {cam_id})" if cam_id is not None else ""
+            self.log_once(f"stops-native-{cam_id}",
+                          f"zoom stops{where}: " + ", ".join(f"{v:g}×" for v in vals))
+        if not vals or not self.get_setting("tele_stop", False):
             return None
-        vals = [float(r) for r in ratios]
         out = [float(int(v) + 1) if v > 1.5 and v - int(v) > 0.05 else v for v in vals]
         if out == vals:
             return None

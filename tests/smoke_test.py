@@ -127,7 +127,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "1.4"
+    assert mod.__version__ == "1.5"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -167,7 +167,13 @@ def main():
     assert plugin.get_setting("uw_720p", False) is False
     plugin.preview_sizes(None, None)
     assert plugin.lens_stops(None) is None
-    assert plugin.lens_stops([1.0, 4.29]) is None  # tele_stop off -> native stops
+    # tele_stop off -> native stops are kept, but they are written to the journal
+    assert plugin.lens_stops([1.0, 4.29], "0") is None
+    assert any("zoom stops (camera 0): 1×, 4.29×" in line for line in plugin.journal)
+    # tele_stop on -> the Pixel 4.29x -> 5x rewrite
+    plugin.settings = {"tele_stop": True}
+    assert plugin.lens_stops([1.0, 4.29], "0") == [1.0, 5.0]
+    plugin.settings = {}
 
     # journal keeps its shape and is capped
     plugin.clear_state()
@@ -192,11 +198,12 @@ def main():
     assert "build" in names
     assert "isRoundDualAvailable" in names
     assert plugin.absent == ()
-    assert any("version 1.4" in line for line in plugin.journal)
+    assert any("version 1.5" in line for line in plugin.journal)
     assert any("stabilization forced via Camera2Interop" in line for line in plugin.journal)
     assert any("seamless switching as in the app" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
     assert any("camera type:" in line for line in plugin.journal)
+    assert any("app stabilization setting:" in line for line in plugin.journal)
     assert any("cameras:" in line or "camera " in line for line in plugin.journal)
 
     # the stabilization hook is a no-op when switched off
@@ -220,6 +227,10 @@ def main():
     plugin.make_rows((lambda: _Any(), broken_row, lambda: _Any()))
     assert len(plugin.make_rows((lambda: _Any(), broken_row, lambda: _Any()))) == 2
     assert any("settings row 1" in line for line in plugin.journal)
+
+    # static access helpers exist (they were the 1.4 bug: Class.forName has no statics)
+    for helper in ("static_field", "static_call", "new_instance", "boxed", "camera2_extender"):
+        assert hasattr(mod, helper), helper
 
     # camera report is a string even without Android
     assert isinstance(plugin.camera_report(), str)

@@ -1,5 +1,25 @@
 # Изменения
 
+## 1.5 — стабилизация заработала
+
+- **Исправлен баг 1.4: статика Camera2 не читалась.** `Class.forName(...)` (своя `java_class`)
+  отдаёт `java.lang.Class` без статических полей, поэтому в журнале было
+  `'Class' object has no attribute 'LENS_FACING'` и `'Class' object has no attribute 'from'`,
+  а `inject_stabilization()` всегда заканчивался строкой `camera is not identified`.
+  Добавлены хелперы `static_field()` (`Field.get(null)`) и `static_call()`
+  (поиск метода по имени и числу аргументов + `invoke(null, …)`), на них переведены
+  `LENS_FACING`, `CONTROL_VIDEO_STABILIZATION_MODE`, `LENS_OPTICAL_STABILIZATION_MODE`,
+  `CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES`, `LENS_INFO_AVAILABLE_*`,
+  `Camera2CameraInfo.from(...)`, `Build.MODEL`, `Build.VERSION.RELEASE`.
+- `camera2_extender()` и `ArrayList` создаются через `new_instance()` (конструктор по типу или
+  числу аргументов) вместо вызова объекта класса; `set_request_option()` пробует прямой вызов
+  и вызов через рефлексию — обобщённый `setCaptureRequestOption(Key, T)` Chaquopy находит не всегда.
+- **Родные зум-стопы пишутся в журнал**: `zoom stops (camera <id>): 1×, 2×, 3×…`
+  (`lens_stops()` теперь принимает id камеры и логирует результат даже при выключенном `tele_stop`).
+- **Сведения о камерах расширены**: `focal`, `aperture`, `zoom` (`CONTROL_ZOOM_RATIO_RANGE`),
+  `max_digital`, `video_stab`, `ois`, `physical`, `stab_key` — по каждому id.
+- В журнал добавлено `app stabilization setting: on/off` (настройка приложения).
+
 ## 1.4 — починка экрана настроек и диагностика
 
 - **Исправлен баг 1.3: экран настроек не открывался.** Причина — `Selector(..., subtext=...)`:
