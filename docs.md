@@ -230,3 +230,24 @@ ruff check --line-length 130 round_cam_vivo.plugin
 
 Приложение требует в индексе `schema >= 1`, `sha256` (64 hex), `size > 0` и `file`;
 имя файла индекса — `extera-plugins.json` в корне репозитория (`GitPluginRepository.kt`).
+
+## Стабилизация №6 (2.5): Long вместо Integer
+
+2.4 доказала, что путь верный: хук `createCaptureRequest` встал (`hooks 12 of 12`) и вызвался
+(`stabilization: the camera refused optical stabilization on (java.lang.Long cannot be cast to
+java.lang.Integer | at android.hardware.camera2.marshal.impl.Marsha…)`).
+
+Причина: `CaptureRequest.Builder.set(CaptureKey<T>, T)` принимает значение как `Object`, и Chaquopy
+упаковывает Python `int` в `java.lang.Long`. Маршаллер ключа `LENS_OPTICAL_STABILIZATION_MODE`
+(и `CONTROL_VIDEO_STABILIZATION_MODE`) ожидает `java.lang.Integer` и падает на касте — сам билдер
+при этом не ломается, исключение перехватывается.
+
+Решение: `boxed(value)` перебирает `Integer.valueOf(jint)`, конструктор `Integer(jint)` и
+рефлексию, проверяет `getClass().getName()` и запоминает сработавший способ в `_box_way`.
+Отладка без догадок: журнал печатает класс записанного значения и класс того, что осталось в
+билдере после `builder.get(key)`.
+
+Второй вывод из журнала: записывать нужно в каждый билдер, а не в первый. CameraX зовёт
+`createCaptureRequest` заново при пересборке запроса, и ключи живут только в объекте, который
+ушёл в `setRepeatingRequest`. Поэтому `stab_written` теперь про журнал, а `stab_sets` — счётчик
+записей; `stab_fail` останавливает попытки, если камера отказала (защита горячего пути).

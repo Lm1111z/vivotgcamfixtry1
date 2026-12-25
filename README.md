@@ -1,4 +1,4 @@
-# Round Cam Fix (Vivo) 2.4 — камера кружков для Vivo X300
+# Round Cam Fix (Vivo) 2.5 — камера кружков для Vivo X300
 
 Плагин для **AyuGram / exteraGram** (движок плагинов, клиент ≥ 13.1.1), который правит съёмку
 кружков в режиме **Camera X**. Это исправленная версия плагина **Round Cam Fix (Pixel) 1.2**
@@ -15,6 +15,26 @@
    раз в 10 секунд, отключённые 60 FPS на фронталке.
 
 ---
+
+## Что нового в 2.5 (после 2.4)
+
+Хук в 2.4 встал (`hooks 12 of 12`), и журнал показал настоящий отказ камеры:
+
+```
+stabilization: the camera refused optical stabilization on (java.lang.Long cannot be cast to java.lang.Integer)
+```
+
+Число из Python доезжало до камеры как `Long`, а ключ `LENS_OPTICAL_STABILIZATION_MODE` требует
+`Integer`. Теперь значение упаковывается явно (`java.lang.Integer`) с проверкой класса, а в журнал
+пишется, чем именно оно записано и что осталось в билдере:
+
+```
+stabilization: optical stabilization on written as java.lang.Integer, the request holds java.lang.Integer
+```
+
+- Ключи теперь пишутся **в каждый** захват-запрос, а не в первый: CameraX пересобирает запрос, и
+  ключи живут только в том билдере, который ушёл в сессию. При отказе повторных попыток нет.
+- В конце открытия — строка `stabilization: the keys went into N capture requests`.
 
 ## Что нового в 2.4 (после 2.3)
 
@@ -227,7 +247,7 @@ the rear camera`), но Vivo её молча игнорирует — карти
    https://github.com/Lm1111z/vivotgcamfixtry1
    ```
 
-4. Установите **Round Cam Fix (Vivo) 2.4** и включите его.
+4. Установите **Round Cam Fix (Vivo) 2.5** и включите его.
 5. Проверьте: Настройки → **Чаты → Камера → Тип камеры: Camera X**.
 
 В самом плагине всё уже настроено под Vivo — трогать тумблеры не нужно.
