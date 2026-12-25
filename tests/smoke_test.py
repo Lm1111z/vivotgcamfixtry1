@@ -147,7 +147,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "2.2"
+    assert mod.__version__ == "2.3"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -232,6 +232,23 @@ def main():
     mod.get_field, mod.is_dual, mod.jnum = orig_field, orig_dual, orig_jnum
     plugin.settings = {}
 
+    # the request builder is only touched while a round camera is being opened or is open
+    plugin.clear_state()
+    class _Builder:
+        def __init__(self):
+            self.written = []
+        def set(self, key, value):
+            self.written.append((key, value))
+    b = _Builder()
+    assert plugin.apply_request_stabilization(b) is None
+    assert b.written == [] and plugin.journal == []
+    # ...and never twice for the same camera open
+    plugin.stab_written = True
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    assert plugin.apply_request_stabilization(b) is None
+    assert b.written == []
+    plugin.clear_state()
+
     # journal keeps its shape and is capped
     plugin.clear_state()
     for i in range(mod.JOURNAL_LINES + 20):
@@ -257,13 +274,15 @@ def main():
     assert "isRoundDualAvailable" in names
     assert "getCameraStabilization" in names
     # the capture-request hook is the last resort: Camera2Interop is stripped from the build
-    # writing camera request keys crashed the Vivo HAL twice: the hook must be gone for good
+    # the per-set hook (which crashed the HAL) must stay gone; keys go in once per session instead
     assert ("android.hardware.camera2.CaptureRequest$Builder", "set", 2) not in registered
+    assert ("android.hardware.camera2.CameraDevice", "createCaptureRequest", 1) in registered
     assert not hasattr(mod, "CaptureKeyHook")
     assert not hasattr(plugin, "inject_capture_keys")
+    assert hasattr(plugin, "apply_request_stabilization")
     assert plugin.absent == ()
-    assert any("version 2.2" in line for line in plugin.journal)
-    assert any("stabilization forced (CameraX native" in line for line in plugin.journal)
+    assert any("version 2.3" in line for line in plugin.journal)
+    assert any("request keys written by the plugin" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
     assert any("camera type:" in line for line in plugin.journal)

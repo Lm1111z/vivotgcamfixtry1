@@ -1,5 +1,26 @@
 # Изменения
 
+## 2.3 — стабилизация как в Camera2-пути приложения: оптика вместо электроники
+
+Пользователь проверил: в Camera2-режиме приложения стабилизация идеальная. В исходниках
+`Camera2Session` при доступной оптической стабилизации ставит `LENS_OPTICAL_STABILIZATION_MODE = ON`
+и одновременно `CONTROL_VIDEO_STABILIZATION_MODE = OFF` — работает оптика, электронная гасится.
+
+- **Новый хук `CameraDevice.createCaptureRequest(int)`** (`CameraDeviceHook`, 12-й): один вызов на
+  сессию вместо перехвата каждого `CaptureRequest.Builder.set` (тот путь в 1.8 и 2.0 валил HAL).
+  `apply_request_stabilization()` пишет в билдер `LENS_OPTICAL_STABILIZATION_MODE = ON` +
+  `CONTROL_VIDEO_STABILIZATION_MODE = OFF`, один раз на открытие камеры, только тыл.
+- **`StabilizationConfigHook` теперь отводит CameraX в сторону**: `getCameraStabilization()` → `false`
+  на время открытия камеры кружка, поэтому CameraX не пишет `PREVIEW_STABILIZATION` и не спорит
+  за ключ. В журнале — `CameraX out of the way` в строке открытия.
+- `request_stab_plan()`: если OIS нет или тумблер `ois` выключен — ставится `EIS on`.
+- Наблюдатель `PreviewStabilizationHook` больше не вводит в заблуждение: пишет
+  `CameraX left it out on the rear camera, the plugin writes the request keys instead`.
+- Журнал: `stabilization path: request keys written by the plugin, CameraX kept out of the way
+  (same key set as the app's Camera2 path)`.
+- Смоук-тест: без открытого кружка билдер не трогается, повторно не трогается при `stab_written`.
+- Версия 2.3.
+
 ## 2.2 — энкодер не разгоняется до 60, когда тыл в 30
 
 - `encoder_fps()`: при включённом `rear_no_60` возвращает `None` (энкодер остаётся на 30 кадрах),
