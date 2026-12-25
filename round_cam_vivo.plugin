@@ -17,7 +17,7 @@ __description__ = (
     "from the periscope or a crop. App menu: \"log\" and \"lens readout (on/off)\"."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.17"
+__version__ = "3.18"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -106,6 +106,9 @@ TELE_VERDICT_FRAMES = 15
 TELE_VERDICT_SHARE = 0.9
 # 3.17: через сколько мс после входа в коридор 3× просим приложение пересобрать превью
 TELE_REBIND_DELAY_MS = 300
+# 3.17: предел пересборок за один запуск приложения. Счётчик неудач растёт только при включённом
+# чтении модулей, поэтому без предела пауза могла бы повторяться при каждом заходе в 3×.
+TELE_REBIND_TOTAL = 6
 NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
 SDK_TIRAMISU = 33
 
@@ -964,6 +967,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.tele_owner = {}      # id суб-модуля → id логической камеры
         self.tele_ratio = 0.0
         self.zoom_last_ask = None   # последняя просьба приложения: по ней видно, подняли ли зум
+        self.zoom_wish = None       # 3.17: то же, но НЕ сбрасывается при пересборке превью (bind_begin)
         self.zoom_printed = 0       # сколько строк про зум действительно показали
         self.zoom_session_min = None
         self.zoom_session_max = None
@@ -999,6 +1003,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.lens_range = {}        # id модуля -> (мин, макс) крата, на котором он стримил
         self.tele_frames = {}       # id модуля -> кадры записи на крате телевика; сбрасывает round_verdict при закрытии
         self.tele_rebinds = 0       # 3.17: сколько раз за этот заход в коридор 3× попросили пересборку превью
+        self.tele_rebind_total = 0  # 3.17: сколько пересборок попросили за весь запуск приложения
         self.phys_keys = None     # ключи запроса, доступные для физических камер
         self.reach_on = None      # тумблер tele_lift, перечитывается раз в STAB_RECHECK
         self.reach_front = True   # открыта ли фронталка: по умолчанию «да», то есть не поднимаем
@@ -1632,7 +1637,9 @@ class RoundCamVivoPlugin(BasePlugin):
             session = self.ctx[-1]["s"] if self.ctx else self.active
             if session is None or is_front(session) or is_dual(session):
                 return None
-            asked = self.zoom_last_ask
+            # zoom_wish, а не zoom_last_ask: пересборка превью (bind_begin) сбрасывает последний и из-за
+            # этого в 3.17 перископный размер не ставился ни разу — журнал: «unknown value»
+            asked = self.zoom_wish
             if not self.tele_ratio or asked is None or asked < self.tele_ratio * TELE_BAND:
                 return None        # приложение ещё не в коридоре телевика
             tele = self.phys_sizes.get(str(self.tele_pid)) or set()
@@ -2095,6 +2102,7 @@ class RoundCamVivoPlugin(BasePlugin):
         if key == self.zoom_key:
             return
         self.zoom_last_ask = value
+        self.zoom_wish = value
         self.zoom_key = key
         self.zoom_logged += 1
         if self.zoom_logged <= ZOOM_LOG_MAX:
@@ -2116,7 +2124,12 @@ class RoundCamVivoPlugin(BasePlugin):
             return
         if self.tele_rebinds or self.size_closed or not self.get_setting("tele_stream", True):
             return
+        if self.tele_rebind_total >= TELE_REBIND_TOTAL:
+            self.log_once("tele-rebind-cap", f"frame size: {TELE_REBIND_TOTAL} rebuilds asked this run — "
+                          "no more, so the telephoto stays as it is until the app restarts")
+            return
         self.tele_rebinds += 1
+        self.tele_rebind_total += 1
         run_on_ui_thread(lambda: self.tele_rebind(value), TELE_REBIND_DELAY_MS)
 
     def tele_rebind(self, value):
