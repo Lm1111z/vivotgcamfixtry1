@@ -492,3 +492,82 @@ camera 0: …, zoom=0.67-10.0x, physical=2,3,4, phys_keys=0, logical=yes
 таблице `CameraMetadata` одно — `yuv_reprocessing`. С 3.7 дубли схлопываются, но не исчезают
 бесследно: в конце строки появляется `(+1 repeated by the HAL)`. Правило: телеметрия обязана
 показывать сомнение, а не прятать его.
+
+## 3.8: урок безопасного режима — и почему зум правится именно в классах приложения
+
+### Что произошло в 3.7
+
+Журнал 3.7 оборвался на `menu item added`, после чего приложение ушло в безопасный режим.
+Состояние тумблера в журнале — `telephoto lift off`, то есть подъём зума не выполнялся никогда:
+падал не код, а **сам факт хука** на `android.hardware.camera2.CaptureRequest$Builder.build()`.
+Тот же класс уже убивал нас нативным крашем в 2.x (`set`). Вывод, зафиксированный в исходнике:
+`CaptureRequest$Builder` в этой сборке хуковать нельзя ни под каким предлогом — ни `set`, ни
+`build`. (Для сравнения: `CameraDeviceImpl.createCaptureRequest` и
+`CameraCaptureSessionImpl.setRepeatingRequest` живут без единого падения через несколько журналов,
+поэтому они остались.)
+
+Почему это вообще возможно: `CaptureRequest$Builder` — класс бутимеджа, его методы инлайнятся и
+используются самим фреймворком ещё до того, как процесс готов принять hook-callback; попытка
+подменить метод превращается в разыменование чего-то уже «вжатого» в другой код. Практический
+критерий для плагина: **хукаем либо классы приложения, либо уже проверенные impl-классы, и никогда
+— классы, которые фреймворк использует в собственных конструкторах/билдерах.**
+
+### Где теперь зум
+
+| Метод | Кто зовёт | Частота | Что делаем |
+|---|---|---|---|
+| `CameraLensSwitcher.setZoom(float)` | `InstantCameraZoomSlider` (кнопки, щипок, свайп) | на изменение + рампа раз в 33 мс | измеряем, поднимаем `param.args[0]` |
+| `CameraXSession.setZoomRatio(float)` | `InstantCameraZoomSlider.sendRatioZoom` | то же | вторая точка на случай другого бэкенда |
+| `CameraCaptureSessionImpl.setRepeatingRequest` | CameraX | на пересборку запроса | только читаем: какое значение ушло в камеру |
+| `CaptureRequest$Builder.build()` | — | — | **запрещено** |
+
+`param.args[0]` — primitive float, поэтому замена аргумента не требует упаковки в `Float`
+(в отличие от `builder.set(Key<Float>, …)`, где без `java.lang.Float` камера вернула бы
+ClassCastException — тот же класс ошибки, что с `Long` в 2.4).
+
+### Как теперь видно, каким модулем телефон стримит
+
+Из источников exteraGram (файл `CameraActiveLens.java`):
+
+```java
+private static final Map<String, String> ACTIVE_PHYSICAL_CAMERA_IDS = new ConcurrentHashMap<>();
+
+public static void onCaptureResult(String logicalCameraId, TotalCaptureResult result) {
+    String physicalCameraId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+    ...
+}
+public static String get(String logicalCameraId) { ... }
+```
+
+а наполняется он из `CameraXSession:395`:
+
+```java
+new Camera2Interop.Extender<>(previewBuilder).setSessionCaptureCallback(CameraActiveLens.CAPTURE_CALLBACK);
+```
+
+Отсюда — две находки сразу:
+
+1. Плагин может читать `CameraActiveLens.get(cam_id)` без всякого хука: это обычный статический
+   метод приложения. Так мы получаем тот самый `→ the HAL streams module 3`.
+2. Если в сборке нет `Camera2Interop$Extender` (мы установили это в 2.x на exteraGram 13.1.1),
+   callback не ставится, кэш пуст, и `CameraLensSwitcher` **сам не видит переключений**:
+   `activeLensIndex(null) = −1` → `isExpectedLens()` возвращает true → «пинок» HAL не происходит.
+   Более того, логика пинка в `onStuckCheck()` дополнительно закрыта условием `guardKey == null`
+   и настройкой `camera_lens_guard_…`, куда приложение записывает `Build.FINGERPRINT` только после
+   того, как однажды увидело смену линзы. То есть на Vivo X300 в 13.1.1 переключатель линз
+   изначально в режиме «ничего не вижу, ничего не делаю».
+
+Именно поэтому 4.0 — не «заставить приложение переключиться», а **дать ему значение, при котором
+HAL переключится сам**: `lifted_zoom` поднимает ratio выше оптического отношения перископа
+(2,97 → 3,33), не трогая ни UI, ни внутренние состояния приложения. Если `the HAL streams module 3`
+появится в журнале с включённым тумблером — цепочка доказана целиком, и можно будет подумать
+о том, чтобы вернуть приложению зрение (тот же `CameraActiveLens.onCaptureResult` плагин может
+подкармливать сам, если найдётся способ получать `TotalCaptureResult` без хуков на билдеры).
+
+### Что дальше
+
+- Если 3.8 снова упадёт — виновник может быть только `CameraCaptureSessionImpl.setRepeatingRequest`
+  (единственный оставшийся framework-хук в этом пути), и он будет удалён первым.
+- Если `zoom: the camera is told …` перестаёт совпадать с `zoom: the app asks for …`, значит
+  CameraX пересобирает запрос сам и наш подъём теряется — тогда точка правки переезжает выше
+  (в `applyZoom` слайдера), что тоже безопасно: это класс приложения.

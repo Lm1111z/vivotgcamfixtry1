@@ -1,5 +1,38 @@
 # Изменения
 
+## 3.8 — исправление краша: зум правится в классах приложения, а не в CaptureRequest$Builder
+
+3.7 роняла exteraGram в безопасный режим. Журнал обрывался сразу после `hooks 14 of 14` и
+`menu item added`, при `telephoto lift off` — значит умирал не подъём зума, а сам хук на
+framework-класс `android.hardware.camera2.CaptureRequest$Builder` (`build()`). Это уже второй
+краш на этом классе: в 2.x нативно падал хук на `set()`.
+
+- Хук на `CaptureRequest$Builder` удалён, запрет зафиксирован комментарием у констант.
+- `SliderZoomHook` → `com.exteragram.messenger.camera.CameraLensSwitcher.setZoom(float)`:
+  общий поток зума для кнопок и щипка, для любого бэкенда камеры (`lensSwitcher → sendRatioZoom
+  → сессия`). `SessionZoomHook` → `CameraXSession.setZoomRatio(float)`: значение, которое
+  приложение говорит CameraX. Оба — классы приложения, вызываются на изменение зума, а не на кадр.
+- `zoom_gate(param, where)` читает `param.args[0]` (primitive float, упаковка не нужна), пишет
+  журнал (`zoom: the app asks for 2.96x (slider)`) и заменяет аргумент на поднятое значение.
+  `lifted_zoom(value)` сохранила прежний коридор: `tele_ratio·0,8 … tele_ratio·1,12` → 3,33×,
+  только тыловая камера, только при включённом тумблере, NaN и не-float не ломают хук.
+- `active_lens()`: приложение само читает `CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`
+  и держит его в `CameraActiveLens` (статический `ConcurrentHashMap`) — плагин берёт оттуда
+  значение без хуков. Строка журнала: `→ the HAL streams module 3` или
+  `→ no lens readout: the app never got an active physical id`. Пустой кэш объясняет поведение
+  приложения: `CameraLensSwitcher` при `activeLensIndex() = −1` считает, что всё в порядке
+  (`isExpectedLens` → true), и не «пинает» HAL — его логика пинка вообще закрыта guard-ключом
+  `camera_lens_guard_…` по `Build.FINGERPRINT`.
+- `observe_repeating` больше не считает диапазон (это делает slider-хук), но пишет, что ушло в
+  сессию: `zoom: the camera is told 3.33x (lifted by the plugin) → …`; `zoom summary` печатает
+  и то, и другое: `…, the camera was told 3.33x`.
+- Хуков 15 (было 14). `__description__` переписана: в ней теперь есть и про перископ, и про то,
+  где правится зум.
+- Смоук-тест: отсутствие `REQUEST_BUILDER` и запрет хуков на `CaptureRequest$Builder`, регистрация
+  двух zoom-хуков, `zoom_gate` (поднятие args[0], None-аргумент, NaN, строка), коридор
+  `lifted_zoom`, передняя камера, дедупликация рампы (7 значений → 6 строк), `active_lens()`
+  с заглушками `static_call` (модуль / пустой кэш / недоступный класс), `zoom summary` с обеих точек.
+
 ## 3.7 — приложение зум просит: измерено, и добавлен тумблер «Телевик в упор»
 
 Журнал 3.6 на V2509A (Android 17) показал рампу настоящего запроса:
