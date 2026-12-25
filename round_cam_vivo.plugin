@@ -53,7 +53,7 @@ __description__ = (
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.10"
+__version__ = "3.11"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -114,7 +114,14 @@ STAB_PREVIEW = 2                # ..._MODE_PREVIEW_STABILIZATION, с Android 13
 OPTICAL_ON = 1                  # CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
 STAB_RECHECK = 0.5              # с, как часто в горячем пути проверяем, не закрылась ли камера
 ZOOM_LOG_MAX = 26               # сколько раз за открытие камеры показать запрос зума в журнале
-TELE_LIFT = 0.12                # на сколько выше оптического отношения модуля поднять запрос зума
+# Ступени подъёма: множитель к оптическому отношению перископа. Журналы 3.9 и 3.10 показали, что
+# 3,33x (1,12) уходит в захват-запрос, а телевик всё равно не включается — значит порог Vivo выше,
+# и подбирать его вслепую по одному значению нельзя. Плагин сам поднимается по ступеням, пока
+# результаты съёмки не скажут, что HAL перешёл на cam 3 (или пока ступени не кончатся).
+LIFT_LADDER = (1.12, 1.25, 1.45, 1.70, 2.00)
+TELE_LIFT = LIFT_LADDER[0]      # на сколько выше оптического отношения модуля поднять запрос зума
+LIFT_PATIENCE = 60              # сколько результатов подряд на нашей ступени ждём смены модуля
+PROBE_CRASH_WINDOW = 180.0      # сек: не закрытая за это время сессия считается аварийной
 # С какого запроса считаем, что человек целился в телевик. Полоса 0,80 (то есть 2,38×) из журнала
 # 3.9 затягивала в 3,33× весь щипок вокруг 2,4×: 401 поднятый запрос за запись там, где в телевик
 # не целились. 0,92 = 2,73x: кнопка 3x (на ней приложение просит 2,96x) остаётся внутри,
@@ -943,7 +950,15 @@ class RoundCamVivoPlugin(BasePlugin):
         self.key_ratio = None
         self.probe_logged = 0
         self.lens_last = None
-        self.lens_probe_forced = False   # пункт меню, без настроек
+        self.lens_probe_state = None     # None — как настройка, True/False — тап по меню
+        self.probe_blocked = False       # подписка запрещена на этот запуск (пережиток прошлого)
+        self.lift_step = 0               # номер ступени подъёма
+        self.lift_locked = False         # HAL перешёл на модуль: ступень больше не меняем
+        self.lift_maxed = False          # ступени кончились, а модуль не сменился
+        self.lift_stuck = 0              # результатов подряд на чужом модуле
+        self.lift_sent = None            # крат, который плагин в последний раз подставил в запрос
+        self.lift_sent_min = None        # границы тех же значений за открытие камеры
+        self.lift_sent_max = None
         self.lens_range = {}        # id модуля -> (мин, макс) крата, на котором он стримил
         self.phys_keys = None     # ключи запроса, доступные для физических камер
         self.reach_on = None      # тумблер tele_lift, перечитывается раз в STAB_RECHECK
@@ -956,6 +971,20 @@ class RoundCamVivoPlugin(BasePlugin):
 
     def on_plugin_load(self):
         self.clear_state()
+        # readout теперь включён по умолчанию, и вот эта проверка — единственная страховка: если
+        # прошлый запуск не закрыл камеру (падение, kill), сейчас подписку не ставим совсем.
+        # Без неё включённый по умолчанию хук превращается в ловушку, из которой пользователь
+        # сам не выберется — экран настроек он найти не смог.
+        try:
+            mark = float(self.get_setting("probe_live", 0) or 0)
+            if mark and now() - mark < PROBE_CRASH_WINDOW:
+                self.probe_blocked = True
+                self.log_msg("lens: the previous run left an open camera behind, so the "
+                             "capture-result readout is skipped for this run; the app menu item "
+                             "turns it back on")
+            self.set_setting("probe_live", 0)
+        except Exception:
+            pass
         targets = (
             (SESSION, "rebindCamera", 0, RebindHook(self)),
             (CONFIG, "getExtendedFramesPerSecond", 0,
@@ -1041,8 +1070,8 @@ class RoundCamVivoPlugin(BasePlugin):
         try:
             self.probe_menu_id = self.add_menu_item(MenuItemData(
                 menu_type=MenuItemType.DRAWER_MENU,
-                text=tr("Round Cam Fix: включить чтение модулей",
-                        "Round Cam Fix: turn on the lens readout"),
+                text=tr("Round Cam Fix: чтение модулей (вкл / выкл)",
+                        "Round Cam Fix: lens readout on / off"),
                 on_click=lambda *_: self.toggle_lens_probe(),
                 item_id="round_cam_vivo_probe",
             ))
@@ -1052,14 +1081,21 @@ class RoundCamVivoPlugin(BasePlugin):
             self.log_msg(f"probe menu item: {e}")
 
     def toggle_lens_probe(self):
-        """Один тап по меню: включить (или выключить) чтение суб-модулей на следующую запись."""
-        self.lens_probe_forced = not self.lens_probe_forced
+        """Один тап по меню: переключить чтение суб-модулей на следующую запись.
+
+        С 3.11 readout включён по умолчанию, поэтому тап должен флипнуть эффективное состояние, а
+        не только переопределение: иначе первое нажатие ничего бы не меняло."""
+        state = self.lens_probe_state
+        if state is None:
+            state = bool(self.get_setting("result_probe", True))
+        self.lens_probe_state = not state     # тап переключает то, что действовало сейчас
         try:
-            self.set_setting("result_probe", self.lens_probe_forced)
+            self.set_setting("result_probe", self.lens_probe_state)
         except Exception:
             pass        # не страшно: переопределение в памяти работает и без сохранения
-        if self.lens_probe_forced:
+        if self.lens_probe_state:
             self.probe_ref = None      # подписка поставится на следующем setRepeatingRequest
+            self.probe_blocked = False
             self.log_msg("lens: the readout is turned on from the menu; the next recording will "
                          "show which sub-camera streams")
             try:
@@ -1076,6 +1112,7 @@ class RoundCamVivoPlugin(BasePlugin):
                 except Exception:
                     pass
             self.probe_ref = False
+            self.probe_blocked = False
             self.log_msg("lens: the readout is turned off from the menu")
             try:
                 BulletinHelper.show_success(tr("Чтение модулей выключено", "Lens readout is off"))
@@ -1245,10 +1282,12 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "On since 3.9: record at 3x and compare with the older "
                                           "clip - a sharper frame means the telephoto is live. Turn "
                                           "it off if the new frame looks worse")),
-                lambda: Switch(key="result_probe", default=False,
+                lambda: Switch(key="result_probe", default=True,
                                text=tr("Смотреть, каким модулем отвечает камера",
                                        "Watch which sub-camera streams"),
-                               subtext=tr("По умолчанию выключено. Спросить приложение, какой модуль "
+                               subtext=tr("С 3.11 включено по умолчанию: без этой подписки плагин "
+                                          "не видит, перешёл ли телефон на перископ, и подбирать "
+                                          "порог приходится вслепую. Спросить приложение, какой модуль "
                                           "сейчас стримит (2 - основной, 3 - перископ, 4 - ширик), "
                                           "нельзя: журнал 3.8 показал, что CameraActiveLens в этой "
                                           "сборке отсутствует, а getActivePhysicalId не публичный. "
@@ -1258,8 +1297,9 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "переключается ли телефон сам и на каком крате. Нужна для "
                                           "одного диагностического ролика: лишние подписки на чужие "
                                           "классы - та причина, по которой 3.7 уехала в безопасный "
-                                          "режим, поэтому тумблер выключен",
-                                          "Off by default. An app cannot be asked which module is "
+                                          "режим — выключите, если после включения кадр станет "
+                                          "дергаться или приложение уйдёт в безопасный режим",
+                                          "On since 3.11. An app cannot be asked which module is "
                                           "streaming (2 - main, 3 - periscope, 4 - ultrawide): the 3.8 "
                                           "journal showed that CameraActiveLens is missing from this "
                                           "build and getActivePhysicalId is not public. The id does "
@@ -1832,8 +1872,8 @@ class RoundCamVivoPlugin(BasePlugin):
         if self.tele_ratio:
             self.log_msg("telephoto: the lift switch is on — on the rear camera any request from "
                          f"{self.tele_ratio * TELE_BAND:.2f}x to "
-                         f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x goes out as "
-                         f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x (module {self.tele_pid} "
+                         f"{self.lift_target():.2f}x goes out as "
+                         f"{self.lift_target():.2f}x (module {self.tele_pid} "
                          "matches at " + f"{self.tele_ratio:.2f}x); the 0.7 / 1 / 3 buttons and "
                          "the front camera are untouched")
         else:
@@ -1875,7 +1915,9 @@ class RoundCamVivoPlugin(BasePlugin):
         if self.zoom_session_logged >= ZOOM_LOG_MAX:
             return
         asked = self.zoom_last_ask
-        target = self.tele_ratio * (1.0 + TELE_LIFT) if self.tele_ratio else 0.0
+        # сравниваем с тем кратом, который реально подставляли, а не со текущей ступенью: за время
+        # между запросом и сессией лестница могла уйти вверх
+        target = self.lift_sent if self.lift_sent else self.lift_target()
         if asked is not None and abs(ratio - asked) <= 0.02:
             return          # ушло ровно то, что просило приложение: вторая строка была бы повтором
         self.zoom_session_logged += 1
@@ -1927,23 +1969,63 @@ class RoundCamVivoPlugin(BasePlugin):
             self.zoom_printed += 1
             self.log_msg(f"zoom: the app asks for {value:.2f}x ({where})")
 
+    def lift_target(self):
+        """Крат, который плагин подставляет вместо запроса приложения, или 0.0."""
+        if not self.tele_ratio:
+            return 0.0
+        return self.tele_ratio * LIFT_LADDER[min(self.lift_step, len(LIFT_LADDER) - 1)]
+
+    def lift_step_up(self, module):
+        """Подняться на ступень: HAL ответил чужим модулем на нашей кратности.
+
+        Считаем не запросы, а результаты съёмки: lift_stuck растёт, пока камера отвечает не cam 3.
+        Потерпели LIFT_PATIENCE кадров — значит эта ступень порога не взяла, идём выше. Когда
+        ступени кончаются, пишем прямым текстом: крат не рычаг, осталась ветка размера потока."""
+        if self.lift_locked or self.lift_maxed:
+            return
+        self.lift_stuck += 1
+        if self.lift_stuck < LIFT_PATIENCE:
+            return
+        self.lift_stuck = 0
+        if self.lift_step + 1 >= len(LIFT_LADDER):
+            self.lift_maxed = True
+            self.log_msg(f"telephoto: even at {self.lift_target():.2f}x the HAL answers module "
+                         f"{module} — the requested ratio is not what picks the lens here, the "
+                         "remaining lever is the stream size")
+            return
+        previous = self.tele_ratio * LIFT_LADDER[self.lift_step]
+        self.lift_step += 1
+        self.log_msg(f"telephoto: at {previous:.2f}x the HAL stayed on module {module} for "
+                     f"{LIFT_PATIENCE} frames, the plugin tries {self.lift_target():.2f}x")
+
     def lifted_zoom(self, value):
         """На сколько поднять зум, чтобы HAL перешёл на перископ, или None, если не надо.
 
         Журнал 3.6: по кнопке 3× приложение отправляет 2.96x, а перископ (cam 3) совпадает
         с основным модулем по углу обзора на 2.97x. Чуть ниже точки переключения HAL остаётся
-        на основном сенсоре и кропает его — отсюда «мыльный зум». Поднимаем до
-        tele_ratio·1,12 (≈3.33x), то есть ровно за порог. Фронталку не трогаем: телевика там
-        нет, а поднятый зум только приблизил бы лицо."""
+        на основном сенсоре и кропает его — отсюда «мыльный зум». Журналы 3.9 и 3.10 показали,
+        что подъёма до 3,33x мало: запрос уходит, модуль не меняется. Поэтому цель больше не
+        константа, а ступень из LIFT_LADDER, которую плагин поднимает сам по результатам съёмки.
+        Фронталку не трогаем: телевика там нет, а поднятый зум только приблизил бы лицо."""
         if self.reach_off or not self.tele_ratio or value != value:
             return None
         self.maybe_refresh_reach()
         if not self.reach_on or self.reach_front:
             return None
-        target = self.tele_ratio * (1.0 + TELE_LIFT)
-        if value < self.tele_ratio * TELE_BAND or value >= target:
+        target = self.lift_target()
+        # Поднимаем только те запросы, которые целились в кнопку 3× (2,73…3,12×). Верх коридора —
+        # не сама ступень: иначе на ступени 5.94x плагин утаскивал бы и осознанный щипок в 4x, то
+        # есть менял бы кадр, который пользователь выбрал сам. Ступень влияет на то, СКОЛЬКО уходит
+        # в сессию, а не на то, КОГДА плагин вмешивается.
+        ceiling = min(target, self.tele_ratio * 1.05)
+        if target <= 0 or value < self.tele_ratio * TELE_BAND or value >= ceiling:
             return None
         self.nudge_sets += 1
+        # запоминаем, что именно уходило: ступень меняется прямо во время записи, и итоговая строка
+        # обязана показывать весь путь, а не только текущее значение
+        self.lift_sent = target
+        self.lift_sent_min = target if self.lift_sent_min is None else min(self.lift_sent_min, target)
+        self.lift_sent_max = target if self.lift_sent_max is None else max(self.lift_sent_max, target)
         if self.nudge_sets == 1:
             self.log_msg(f"telephoto: the zoom is lifted to {target:.2f}x instead of {value:.2f}x "
                          f"(module {self.tele_pid} matches at {self.tele_ratio:.2f}x, so the request "
@@ -1954,15 +2036,25 @@ class RoundCamVivoPlugin(BasePlugin):
         """Подписаться на результаты камеры, чтобы увидеть, каким суб-модулем она стримит.
 
         Вызывается из хука setRepeatingRequest, где вторым аргументом лежит колбэк камеры: имя класса брать
-        нельзя (R8), поэтому метод ищем у самого объекта. Тумблер result_probe выключен по умолчанию:
-        лишняя подписка на класс, который нашли в рантайме, — это ровно тот тип риска, на котором 3.7
-        уехала в безопасный режим. Зато карта «крат -> модуль» закрывает главный вопрос 4.0 без глаз
-        пользователя: если при 3,5x и 8x в ней появляется module 3, HAL переключается сам, и подъёму
-        достаточно перешагнуть найденную границу. Подписка ставится один раз и снимается при выгрузке
-        плагина; при любой неудаче probe_ref становится False и попытка не повторяется."""
+        нельзя (R8), поэтому метод ищем у самого объекта.
+
+        С 3.11 readout включён по умолчанию: четыре журнала подряд пришли без единой строки
+        `lens:`, потому что экран настроек плагина на телефоне так и не нашли, а без этих строк
+        вопрос 4.0 не закрыть совсем. Риск ровно тот, что угробил 3.7 (лишняя подписка на класс,
+        который нашли в рантайме), поэтому подстраховка не в тумблере, а в метке probe_live: если
+        прошлый запуск оставил камеру открытой, в этом запуске подписка не ставится ни при каких
+        настройках; один тап по пункту меню возвращает её. Хук работает только пока открыт кружок,
+        читает из результата два значения и ничего не меняет. Карта «крат -> модуль» заодно решает,
+        наш это подъём в сессии или крат приложения. Подписка ставится один раз, снимается при
+        выгрузке плагина, а при любой неудаче probe_ref становится False и попытка не повторяется."""
         if callback is None or self.probe_ref is not None:
             return
-        if not (self.lens_probe_forced or self.get_setting("result_probe", False)):
+        if self.probe_blocked:
+            return
+        state = self.lens_probe_state
+        if state is None:
+            state = self.get_setting("result_probe", True)
+        if not state:
             return
         method = None
         try:
@@ -1992,7 +2084,17 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "the readout is off")
             return
         self.probe_ref = ref
-        self.log_msg("lens: the plugin now watches the capture results to see which sub-camera streams")
+        try:
+            cls_name = str(method.getDeclaringClass().getName())[:60]
+        except Exception:
+            cls_name = "unknown"
+        self.log_msg("lens: the plugin now watches the capture results to see which sub-camera "
+                     "streams (callback class " + cls_name + ")")
+        try:
+            # метка «подписка жива»: если приложение умрёт с ней, следующий запуск не подписывается
+            self.set_setting("probe_live", now())
+        except Exception:
+            pass
 
     def find_capture_callback(self, clazz):
         """onCaptureCompleted на реальном классе колбэка: вверх по иерархии, мосты не берём."""
@@ -2032,6 +2134,27 @@ class RoundCamVivoPlugin(BasePlugin):
         name = str(module) if module is not None else "none"
         if value is not None and value != value:
             value = None
+        # ради этих трёх строк всё и затевалось: HAL либо перешёл на наш модуль, либо нет
+        if name != "none" and self.tele_pid:
+            if name == self.tele_pid:
+                if not self.lift_locked:
+                    self.lift_locked = True
+                    self.lens_last = name      # одна строка вместо двух про тот же модуль
+                    here = f" at {value:.2f}x" if value is not None else ""
+                    self.log_msg(f"lens: the HAL streams module {name}{here} — "
+                                 f"the lift found the switch point, it stays at "
+                                 f"{self.lift_target():.2f}x")
+                self.lift_stuck = 0
+            else:
+                # считаем вслух только те кадры, где наш крат действительно дошёл до сессии:
+                # на чужом значении (щипок пользователя) лестницу поднимать нельзя
+                target = self.lift_target()
+                seen = value
+                if seen is None:
+                    # HAL не положил крат в результат — тогда верим наблюдателю setRepeatingRequest
+                    seen = self.zoom_session_max
+                if target and seen is not None and abs(seen - target) <= 0.10:
+                    self.lift_step_up(name)
         if value is not None:
             lo, hi = self.lens_range.get(name, (value, value))
             self.lens_range[name] = (min(lo, value), max(hi, value))
@@ -2081,8 +2204,17 @@ class RoundCamVivoPlugin(BasePlugin):
                      f"{self.zoom_session_max:.2f}x")
         if self.tele_ratio:
             line += f", the periscope (cam {self.tele_pid}) matches at {self.tele_ratio:.2f}x"
+            if self.lift_maxed:
+                line += f", the lift ran out of steps at {self.lift_target():.2f}x without a switch"
+            elif self.lift_locked:
+                line += f", the lift stopped climbing at {self.lift_target():.2f}x, where the HAL switched"
             if nudge:
-                lifted = f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x"
+                if self.lift_sent_min is not None and self.lift_sent_max is not None \
+                        and self.lift_sent_max - self.lift_sent_min > 0.01:
+                    lifted = (f"{self.lift_sent_min:.2f}x, then up to {self.lift_sent_max:.2f}x "
+                              f"(the current step is {self.lift_target():.2f}x)")
+                else:
+                    lifted = f"{self.lift_target():.2f}x"
                 line += f", the plugin lifted {nudge} request{'s' if nudge != 1 else ''} to {lifted}"
             elif hi < self.tele_ratio:
                 line += " — the request stayed below that point, so 3× was a crop of the main sensor"
@@ -2456,6 +2588,10 @@ class RoundCamVivoPlugin(BasePlugin):
                 self.stab_summary()
                 self.zoom_summary()
                 self.lens_map_summary()
+                try:
+                    self.set_setting("probe_live", 0)   # закрылось само: прошлый запуск чист
+                except Exception:
+                    pass
                 self.stop_watch(key, "camera closed")
                 if self.active is not None and self.active.hashCode() == key:
                     self.active = None  # не держим в памяти ни камеру, ни экран записи
