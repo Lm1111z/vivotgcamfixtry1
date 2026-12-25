@@ -77,13 +77,33 @@ previewBuilder.setPreviewStabilizationEnabled(!isDualMode && enablePreviewStabil
 * `create_settings()` целиком в `try/except` → в худшем случае пустой экран, но хуки работают;
 * журнал доступен через пункт меню (`MenuItemType.DRAWER_MENU`), а не только с экрана настроек.
 
+## Статика Java: только через рефлексию
+
+`Class.forName(...)` (функция `java_class`) возвращает `java.lang.Class`, у которого **нет**
+статических полей представляемого класса — отсюда ошибки 1.4
+`'Class' object has no attribute 'LENS_FACING'` / `'from'`. Поэтому:
+
+```python
+def static_field(cls_name, field_name):   # Field.get(null)
+def static_call(cls_name, method_name, *args):  # поиск по имени+арности, invoke(null, ...)
+def new_instance(cls_name, *args):        # конструктор по типу, иначе по числу аргументов
+```
+
+`config_call()` пробует `jclass(CONFIG).getX()` (в SDK это работает) и падает в `static_call`.
+Через рефлексию обязательно идти за `CameraCharacteristics.LENS_FACING`,
+`CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE`, `LENS_OPTICAL_STABILIZATION_MODE`,
+`Camera2CameraInfo.from(CameraInfo)`, `Build.MODEL`.
+
 ## Диагностика
 
 * `camera type: <CAMERA_1|CAMERA_2|CAMERA_X>` — `ExteraConfig.getCameraType().name()`.
   Важно: по умолчанию приложение ставит `CameraType.CAMERA_X` только при
   `SharedConfig.getDevicePerformanceClass() == PERFORMANCE_CLASS_HIGH`, иначе `CAMERA_1` —
   в этих режимах хуки `CameraXSession` не срабатывают вообще, и плагин ничего не меняет.
-* `camera <id>: ...` — по каждой камере: `focal`, `zoom` (`CONTROL_ZOOM_RATIO_RANGE`),
+* `zoom stops (camera <id>): 1×, 2×, 3×…` — что вернул `CameraLensStops.opticalZoomRatios`
+  (кнопки модулей). Если телевика в списке нет — правится здесь (см. `tele_stop`).
+* `camera <id>: ...` — по каждой камере: `focal`, `aperture`, `zoom` (`CONTROL_ZOOM_RATIO_RANGE`),
+  `max_digital`,
   `video_stab` (`CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES`), `ois`
   (`LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION`), `physical` (`getPhysicalCameraIds`),
   `stab_key` (ключ есть в `getAvailableCaptureRequestKeys`). По этим данным правится телевик.
