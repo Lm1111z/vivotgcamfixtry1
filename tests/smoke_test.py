@@ -151,7 +151,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.4"
+    assert mod.__version__ == "3.5"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -325,6 +325,45 @@ def main():
     del plugin.camera_shape, plugin.characteristics_of
     plugin.camera_shape, plugin.characteristics_of = shape, chars_of
 
+    # 3.5: the telephoto is identified by the field-of-view ratio, the way CameraLensStops does it
+    cls = mod.RoundCamVivoPlugin
+    # оптические форматы: 1/1.4" -> 11.43 мм, 1/1.95" -> 8.21 мм, 1/2.76" -> 5.80 мм диагонали
+    base = cls.half_fov_tan(6.25, 11.43)          # main: 23 mm equivalent, HAL says 6.25 mm
+    tele = base / cls.half_fov_tan(13.3, 8.21)    # periscope: 70 mm equivalent
+    wide = base / cls.half_fov_tan(2.01, 5.80)    # ultrawide: 15 mm equivalent
+    assert 2.8 < tele < 3.2, tele                 # ~3.0x: the X300 periscope
+    assert 0.55 < wide < 0.8, wide                # ~0.65x: the ultrawide
+    assert round(6.25 * 43.27 / 11.43) == 24      # эквивалент считается так же, как в отчёте
+    assert cls.half_fov_tan(0, 1) == 0.0 and cls.sensor_diag(None) == 0.0
+
+    # the zoom the app asks for is visible in the request, deduped and capped
+    plugin.journal, plugin.logged_once = [], set()
+    plugin.zoom_last, plugin.zoom_logged = None, 0
+    saved_field = mod.static_field
+    mod.static_field = lambda cls_name, name: "zoom-key" if name == "CONTROL_ZOOM_RATIO" else _Any()
+
+    class _ZoomBuilder:
+        ratio = 3.0
+
+        def get(self, key):
+            return self.ratio
+
+    zb = _ZoomBuilder()
+    plugin.observe_zoom(zb)
+    assert any("the request asks for 3.00x" in line for line in plugin.journal)
+    zb.ratio = 3.01
+    plugin.observe_zoom(zb)
+    assert len([line for line in plugin.journal if "the request asks for" in line]) == 1
+    zb.ratio = 1.0
+    plugin.observe_zoom(zb)
+    assert any("the request asks for 1.00x" in line for line in plugin.journal)
+    zb.ratio = None
+    plugin.observe_zoom(zb)
+    assert any("leaves CONTROL_ZOOM_RATIO unset" in line for line in plugin.journal)
+    mod.static_field = saved_field
+    plugin.journal, plugin.logged_once = [], set()
+    plugin.zoom_last, plugin.zoom_logged = None, 0
+
     # the request builder is only touched while a round camera is being opened or is open
     plugin.clear_state()
     class _Builder:
@@ -333,6 +372,8 @@ def main():
         def set(self, key, value):
             self.written.append((key, value))
         def get(self, key):
+            if key == "zoom-key":
+                return 1.0
             return self.written[-1][1]
     b = _Builder()
     assert plugin.apply_request_stabilization(b) is None
@@ -464,7 +505,7 @@ def main():
     for needle in needles:
         assert needle in src, needle
     assert plugin.absent == ()
-    assert any("version 3.4" in line for line in plugin.journal)
+    assert any("version 3.5" in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)

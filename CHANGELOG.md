@@ -1,5 +1,28 @@
 # Изменения
 
+## 3.5 — суб-камеры читаются правильно, телевик найден, добавлен мониторинг зума
+
+Журнал 3.4 показал `physical=2,3,4`: три физических модуля приложение видит — вывод 3.3 был
+ошибкой (см. 3.4). Но детали модулей не читались:
+`cam 2: 'CameraCharacteristics' object has no attribute 'getPhysicalCameraCharacteristics'`.
+
+- `physical_chars()`: сначала `CameraManager.getCameraCharacteristics(physicalId)` (документация
+  CameraManager разрешает физические id логической мультикамеры), затем
+  `CameraCharacteristics.getPhysicalCameraCharacteristics`, затем `PHYSICAL_CAMERA_SENSOR_INFO`
+  (Android 14+). В журнал попадает `via=manager|chars|sensor_info`.
+- `sensor_diag()` / `half_fov_tan()` / `focal_of()`: по суб-модулю считаются `equiv≈…mm` и
+  `ratio=…x` (отношение тангенсов половин углов — та же математика, что в `CameraLensStops`),
+  и `zoom verdict:` называет `telephoto candidate: cam N (optical …, ois …)`.
+- `camera_line` принимает `sink` со списком теле-кандидатов; добавлен `phys_keys=N`
+  (`getAvailablePhysicalCameraRequestKeys`).
+- `cap_values()` перечисляет `REQUEST_AVAILABLE_CAPABILITIES_*` из полей `CameraMetadata`:
+  в 3.4 собственный список имён дал `yuv_reprocessing` дважды и `n3`.
+- `observe_zoom()`: раз в `STAB_RECHECK` читает `CONTROL_ZOOM_RATIO` из билдера и пишет
+  `zoom: the request asks for N.NNx` (до `ZOOM_LOG_MAX = 12` строк за открытие камеры, дедупликация
+  ±0.05). Это ответ на вопрос, просит ли приложение зум 3.0 или кропает кадр само.
+- Смоук-тест: математика ratio на числах X300 (23 мм ↔ 70 мм ↔ 15 мм), дедупликация и лимит
+  мониторинга зума, маркеры новых маршрутов чтения суб-камер.
+
 ## 3.4 — «physical=none» был ошибкой плагина, вывод про перископ отозван
 
 `getPhysicalCameraIds()` отдаёт `java.util.Set`, а `java_items()` разворачивал только

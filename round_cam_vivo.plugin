@@ -31,7 +31,7 @@ __description__ = (
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.4"
+__version__ = "3.5"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -81,6 +81,7 @@ STAB_ON = 1                     # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MOD
 STAB_PREVIEW = 2                # ..._MODE_PREVIEW_STABILIZATION, с Android 13
 OPTICAL_ON = 1                  # CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
 STAB_RECHECK = 0.5              # с, как часто в горячем пути проверяем, не закрылась ли камера
+ZOOM_LOG_MAX = 12               # сколько раз за открытие камеры показать запрос зума в журнале
 NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
 SDK_TIRAMISU = 33
 
@@ -349,14 +350,36 @@ CAP_NAMES = (
 _caps = [None]  # имя константы → её числовое значение
 
 
+CAP_PREFIX = "REQUEST_AVAILABLE_CAPABILITIES_"
+
+
 def cap_values() -> dict:
+    """имя возможности → её числовое значение, как его знает этот Android.
+
+    Номера констант между версиями менялись (в 3.3 я насчитал logical_multi_camera от 18 «по
+    памяти» и попал мимо), поэтому сначала перечисляем поля CameraMetadata, и только если
+    рефлексию достать не удалось — опускаемся до заготовленного списка имён."""
     if _caps[0] is None:
         found = {}
-        for name in CAP_NAMES:
-            try:
-                found[name] = int(static_field(CAMERA_METADATA, "REQUEST_AVAILABLE_CAPABILITIES_" + name))
-            except Exception:
-                continue
+        try:
+            for field in java_class(CAMERA_METADATA).getFields():
+                name = str(field.getName())
+                if not name.startswith(CAP_PREFIX):
+                    continue
+                key = name[len(CAP_PREFIX):]
+                try:
+                    value = int(field.get(None))
+                except Exception:
+                    continue
+                found.setdefault(key, value)
+        except Exception:
+            found = {}
+        if not found:
+            for name in CAP_NAMES:
+                try:
+                    found[name] = int(static_field(CAMERA_METADATA, CAP_PREFIX + name))
+                except Exception:
+                    continue
         _caps[0] = found
     return _caps[0]
 
@@ -779,7 +802,9 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_sets = 0        # сколько захват-запросов получили ключи за это открытие камеры
         self.stab_plan = None     # (ключ, упакованное значение) — считаем один раз на открытие
         self.stab_check_at = 0.0  # когда в горячем пути последний раз спрашивали Java
-        self.stab_front = False   # для какой камеры посчитан план (фронт/тыл)
+
+        self.zoom_last = None     # последний показанный в журнале запрос зума
+        self.zoom_logged = 0      # сколько строк про зум уже было
         self.selector = None      # камера, для которой собирается превью
         self.selector_at = 0.0
         self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
@@ -1070,54 +1095,134 @@ class RoundCamVivoPlugin(BasePlugin):
             manager = app_context().getSystemService("camera")
             ids = java_items(manager.getCameraIdList())
             lines.append("camera ids: " + ", ".join(str(i) for i in ids) + f" ({len(ids)} total)")
-            with_phys = []
+            with_phys, tele = [], []
             for cam_id in ids:
                 try:
-                    lines.append(self.camera_line(manager, cam_id))
+                    lines.append(self.camera_line(manager, cam_id, tele))
                     pids, _note = self.camera_shape(manager.getCameraCharacteristics(cam_id))
                     if pids:
                         with_phys.append(f"{cam_id}→{'/'.join(pids)}")
                 except Exception as e:
                     lines.append(f"camera {cam_id}: {e}")
-            lines.append("zoom verdict: " + ("sub-cameras are visible (" + ", ".join(with_phys)
-                         + ") — the telephoto can be reached" if with_phys else
-                         "no sub-cameras are exposed to third-party apps, so 3× and up is a digital "
-                         "crop; the periscope cannot be switched on from a plugin"))
+            if not with_phys:
+                lines.append("zoom verdict: no sub-cameras are exposed to third-party apps, so 3× and "
+                             "up is a digital crop; the periscope cannot be switched on from a plugin")
+            else:
+                best = max(tele, key=lambda t: t[1]) if tele else None
+                lines.append("zoom verdict: sub-cameras are visible (" + ", ".join(with_phys)
+                             + ")"
+                             + (f"; telephoto candidate: cam {best[0]} (optical {best[1]:.2f}×, ois "
+                                f"{best[2]}) — 4.0 is about making CameraX stream from it"
+                                if best else "; no module with a narrower field of view was found — "
+                                             "the telephoto is either absent or hidden"))
         except Exception as e:
             lines.append(f"cameras: {e}")
         return " | ".join(lines) if lines else "cameras: not available"
 
-    def physical_details(self, chars, pids) -> str:
-        """Что видно внутри логической камеры: фокусные и зум каждого физического модуля.
+    @staticmethod
+    def sensor_diag(chars) -> float:
+        """Диагональ сенсора в мм по SENSOR_INFO_PHYSICAL_SIZE — нужна для эквивалента и угла."""
+        try:
+            size = chars.get(static_field(CAMERA_CHARS, "SENSOR_INFO_PHYSICAL_SIZE"))
+            return (float(size.getWidth()) ** 2 + float(size.getHeight()) ** 2) ** 0.5
+        except Exception:
+            return 0.0
 
-        По этому решается вопрос про телевик: перископ Vivo X300 — это 70 мм эквивалента,
-        его физическая фокусная сильно больше 6,25 мм у основного модуля. Пустой список означает
-        «приложение не видит суб-камеры» только вместе с count=0: до 3.4 этот же случай рождала
-        ошибка читателя коллекций (он понимал только массивы), поэтому empty без size не считаем
-        диагнозом."""
+    @staticmethod
+    def half_fov_tan(focal, diag) -> float:
+        """tan(половины угла обзора). Отношение этих величин двух камер и есть «оптический крат» —
+        так же считает CameraLensStops приложения (halfFieldOfViewTangent)."""
+        try:
+            if focal <= 0 or diag <= 0:
+                return 0.0
+            return diag / (2.0 * float(focal))
+        except Exception:
+            return 0.0
+
+    def physical_chars(self, manager, chars, pid):
+        """Характеристики суб-модуля и путь, которым достали.
+
+        Метода CameraCharacteristics.getPhysicalCameraCharacteristics в API приложения нет
+        (журнал 3.4: «'CameraCharacteristics' object has no attribute …»). Физический id
+        отдаёт CameraManager.getCameraCharacteristics: документация CameraManager прямо
+        говорит, что cameraId может быть «a physical camera ID that can only be used as part
+        of a logical multi-camera». Третья попытка — PHYSICAL_CAMERA_SENSOR_INFO (Android 14+)."""
+        try:
+            return manager.getCameraCharacteristics(str(pid)), "manager"
+        except Exception:
+            pass
+        try:
+            return chars.getPhysicalCameraCharacteristics(pid), "chars"
+        except Exception:
+            pass
+        return None, ""
+
+    @staticmethod
+    def sensor_info(chars, pid):
+        """PhysicalCameraSettings суб-модуля из ANDROID_PHYSICAL_CAMERA_SENSOR_INFO (API 34)."""
+        try:
+            info = chars.get(static_field(CAMERA_CHARS, "PHYSICAL_CAMERA_SENSOR_INFO"))
+            return None if info is None else info.get(str(pid))
+        except Exception:
+            return None
+
+    @staticmethod
+    def focal_of(chars) -> float:
+        try:
+            vals = [float(v) for v in java_items(
+                chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_FOCAL_LENGTHS")))]
+            return min(vals) if vals else 0.0
+        except Exception:
+            return 0.0
+
+    def physical_details(self, manager, chars, pids, sink=None):
+        """Отчёт по суб-модулям логической камеры + список теле-кандидатов в sink.
+
+        Телевик узнаётся по отношению углов обзора (ratio > 1.6) и по физической фокусной:
+        у перископа X300 (70 мм эквивалента, сенсор 1/1.95″) она ≈14–15 мм против 6,25 мм
+        у основного модуля. Заодно печатаем потоки модуля: если нужный приложению размер
+        (1792×1008) там есть, CameraX физически может снимать этим модулем."""
+        base_focal, base_diag = self.focal_of(chars), self.sensor_diag(chars)
         out = []
         for pid in pids[:4]:
-            try:
-                pc = chars.getPhysicalCameraCharacteristics(pid)
-                d = []
-                pf = [float(v) for v in java_items(
-                    pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_FOCAL_LENGTHS")))]
-                if pf:
-                    d.append("focal=" + "/".join(f"{v:g}" for v in pf) + "mm")
-                pa = [float(v) for v in java_items(
-                    pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_APERTURES")))]
-                if pa:
-                    d.append("f/" + "/".join(f"{v:g}" for v in pa))
-                try:
-                    rz = pc.get(static_field(CAMERA_CHARS, "CONTROL_ZOOM_RATIO_RANGE"))
-                    d.append(f"zoom={float(rz.getLower()):.2f}-{float(rz.getUpper()):.1f}x")
-                except Exception:
-                    pass
-                po = int_list(pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
-                d.append("ois=" + ("on" if OPTICAL_ON in po else "-"))
-                out.append(f"cam {pid}: " + ", ".join(d))
-            except Exception as e:
-                out.append(f"cam {pid}: {one_line(e, 70)}")
+            pc, route = self.physical_chars(manager, chars, pid)
+            focal, diag, ois, extra = 0.0, 0.0, "-", ""
+            if pc is not None:
+                focal, diag = self.focal_of(pc), self.sensor_diag(pc)
+                ois = "on" if OPTICAL_ON in int_list(
+                    pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION"))) else "-"
+                extra = ", " + self.stream_note(pc)
+            else:
+                info = self.sensor_info(chars, pid)
+                if info is not None:
+                    route = "sensor_info"
+                    try:
+                        focal = float(info.getFocalLength())
+                    except Exception:
+                        focal = 0.0
+                    try:
+                        arr = info.getPixelArray()
+                        diag = (float(arr.getWidth()) ** 2 + float(arr.getHeight()) ** 2) ** 0.5
+                    except Exception:
+                        diag = 0.0
+            if not route:
+                out.append(f"cam {pid}: no characteristics")
+                continue
+            bits = [f"via={route}"]
+            if focal:
+                bits.append(f"focal={focal:g}mm")
+            if focal and diag:
+                bits.append(f"equiv≈{round(focal * 43.27 / diag):d}mm")
+                ratio = 0.0
+                if base_focal and base_diag:
+                    base_tan = self.half_fov_tan(base_focal, base_diag)
+                    ratio = base_tan / self.half_fov_tan(focal, diag) if base_tan else 0.0
+                if ratio:
+                    bits.append(f"ratio={ratio:.2f}x")
+                    if ratio > 1.6 and sink is not None:
+                        sink.append((str(pid), ratio, ois))
+            bits.append("ois=" + ois)
+            out.append(f"cam {pid}: " + ", ".join(bits) + extra)
         return "; ".join(out)
 
     @staticmethod
@@ -1151,7 +1256,7 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception as e:
             return f"streams=? ({one_line(e, 50)})"
 
-    def camera_line(self, manager, cam_id) -> str:
+    def camera_line(self, manager, cam_id, sink=None) -> str:
         chars = manager.getCameraCharacteristics(cam_id)
         pids, phys_err = self.camera_shape(chars)
         physical = list(pids)
@@ -1184,9 +1289,14 @@ class RoundCamVivoPlugin(BasePlugin):
         parts.append("physical=" + (",".join(physical) if physical else
                                      ("none (" + phys_err + ")" if phys_err else "none")))
         if pids:
-            details = self.physical_details(chars, pids)
+            details = self.physical_details(manager, chars, pids, sink)
             if details:
                 parts.append(details)
+            try:  # можно ли вообще слать запросы конкретному суб-модулю
+                keys = java_items(chars.getAvailablePhysicalCameraRequestKeys())
+                parts.append(f"phys_keys={len(keys)}")
+            except Exception:
+                pass
         caps = int_list(chars.get(static_field(CAMERA_CHARS, "REQUEST_AVAILABLE_CAPABILITIES")))
         known = cap_values()
         parts.append("caps=" + cap_names(caps))
@@ -1407,6 +1517,29 @@ class RoundCamVivoPlugin(BasePlugin):
             return ([(stab_key, STAB_ON, "EIS on")], "electronic stabilization on")
         return None, None
 
+    def observe_zoom(self, builder):
+        """Какой зум приложение просит у камеры в этом запросе.
+
+        Нужно для 4.0: по кнопке 3× видно, уезжает ли CONTROL_ZOOM_RATIO на 3.0 (тогда
+        переключение на перископ — дело HAL) или остаётся около 1.0 (тогда приложение
+        само кропает кадр и никто его не поправит)."""
+        try:
+            raw = builder.get(static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO"))
+            value = float(raw) if raw is not None else None
+        except Exception as e:
+            self.log_once("zoom-get", f"zoom: CONTROL_ZOOM_RATIO is not readable ({one_line(e, 60)})")
+            return
+        if value is None:
+            self.log_once("zoom-none", "zoom: the app leaves CONTROL_ZOOM_RATIO unset in the request "
+                                       "(the zoom is applied somewhere else)")
+            return
+        if self.zoom_last is not None and abs(value - self.zoom_last) < 0.05:
+            return
+        self.zoom_last = value
+        self.zoom_logged += 1
+        if self.zoom_logged <= ZOOM_LOG_MAX:
+            self.log_msg(f"zoom: the request asks for {value:.2f}x")
+
     def apply_request_stabilization(self, builder):
         """Стабилизация в билдер запроса камеры.
 
@@ -1423,6 +1556,7 @@ class RoundCamVivoPlugin(BasePlugin):
             # раз в полсекунды проверяем, что кружок ещё открыт: чужие камеры не трогаем
             if now() - self.stab_check_at > STAB_RECHECK:
                 self.stab_check_at = now()
+                self.observe_zoom(builder)
                 if (not self.ctx and self.active is None) or \
                         (self.active is not None and is_closed(self.active)):
                     self.stab_summary()
@@ -1551,6 +1685,8 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_sets = 0
         self.stab_plan = None
         self.stab_check_at = 0.0
+        self.zoom_last = None
+        self.zoom_logged = 0
         self.ctx.append({"s": session, "t0": now(), "applied": set()})
 
     def bind_end(self, session):
