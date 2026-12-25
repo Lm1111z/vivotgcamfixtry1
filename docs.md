@@ -251,3 +251,30 @@ java.lang.Integer | at android.hardware.camera2.marshal.impl.Marsha…)`).
 `createCaptureRequest` заново при пересборке запроса, и ключи живут только в объекте, который
 ушёл в `setRepeatingRequest`. Поэтому `stab_written` теперь про журнал, а `stab_sets` — счётчик
 записей; `stab_fail` останавливает попытки, если камера отказала (защита горячего пути).
+
+## 3.0: что подтвердила проверка на устройстве
+
+Журнал 2.5 с Vivo X300:
+
+```
+hooks 12 of 12
+stabilization: optical stabilization on written as java.lang.Integer, the request holds int
+stabilization: electronic stabilization off written as java.lang.Integer, the request holds int
+stabilization: optical stabilization on, electronic off (same as the app's Camera2 path)
+```
+
+Выводы, которые важны для будущих правок:
+
+1. `CameraDevice.createCaptureRequest` — рабочая точка входа: один вызов, в нём уже есть билдер,
+   и `builder.set()` принимает наши ключи. Частота — раз на открытие камеры (строки
+   `the keys went into 1 capture request`), так что это не горячий путь.
+2. Chaquopy читает значение обратно как Python `int` (`the request holds int`), то есть после
+   `Integer`-упаковки ключ в билдере лежит целым числом — проверка `builder.get()` пригодна
+   как индикатор, но класс она не показывает.
+3. Стабилизация держится до конца записи (`camera closed` без ошибок), фреймрейт 30 FPS,
+   `#1 rear: bound in 14 ms`.
+4. Фронтальная камера остаётся за CameraX (`front_stab_keys` по умолчанию выключен): на ней нет
+   оптики, и обрезка кадра — единственный способ всё испортить. Отдельный тумблер даёт способ
+   сравнить без смены дефолтов.
+
+Осталось: 4.0 — телевик (ныне стопы 0.7 / 1 / 3, в родной камере 0.6 / 1 / 3 / 6).

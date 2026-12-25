@@ -1,5 +1,24 @@
 # Изменения
 
+## 3.0 — релиз: стабилизация работает
+
+2.5 подтвердила на Vivo X300, что кадр держится. Журнал с устройства:
+
+```
+stabilization: optical stabilization on written as java.lang.Integer, the request holds int
+stabilization: electronic stabilization off written as java.lang.Integer, the request holds int
+stabilization: optical stabilization on, electronic off (same as the app's Camera2 path)
+```
+
+- `__description__` переписана: путь — ключи захват-запроса (OIS ON + EIS OFF), не Camera2Interop.
+- Новый тумблер `front_stab_keys` (по умолчанию выключен): писать ли стабилизацию и во фронтальную
+  камеру. Пока выключен, фронталку ведёт CameraX — поведение совпадает с 2.5.
+- `stabilization: the keys went into N capture request(s)` пишется и при N = 1.
+- Формулировки журнала: строка про Camera2Interop больше не читается как отказ плагина; строка
+  `stabilization path:` называет конкретные ключи.
+- Смоук-тест: фронтальная камера с новым тумблером, повторная запись в каждый запрос, прекращение
+  попыток после отказа, список тумблеров включает `front_stab_keys`.
+
 ## 2.5 — значения упаковываются в java.lang.Integer
 
 Хук 2.4 подключился (`hooks 12 of 12`), но камера отвергла оба ключа:
