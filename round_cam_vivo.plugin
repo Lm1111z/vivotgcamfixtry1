@@ -24,7 +24,7 @@ __description__ = (
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.1"
+__version__ = "3.2"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -72,6 +72,8 @@ STAB_OFF = 0                    # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MOD
 STAB_ON = 1                     # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
 STAB_PREVIEW = 2                # ..._MODE_PREVIEW_STABILIZATION, с Android 13
 OPTICAL_ON = 1                  # CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+STAB_RECHECK = 0.5              # с, как часто в горячем пути проверяем, не закрылась ли камера
+NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
 SDK_TIRAMISU = 33
 
 POLL_START_MS = 250          # опрос, пока камера открывается
@@ -708,6 +710,9 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_written = False # вывод про стабилизацию уже был в журнале
         self.stab_fail = False    # камера отказала принимать ключи — больше не пробуем
         self.stab_sets = 0        # сколько захват-запросов получили ключи за это открытие камеры
+        self.stab_plan = None     # (ключ, упакованное значение) — считаем один раз на открытие
+        self.stab_check_at = 0.0  # когда в горячем пути последний раз спрашивали Java
+        self.stab_front = False   # для какой камеры посчитан план (фронт/тыл)
         self.selector = None      # камера, для которой собирается превью
         self.selector_at = 0.0
         self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
@@ -994,7 +999,9 @@ class RoundCamVivoPlugin(BasePlugin):
         lines = []
         try:
             manager = app_context().getSystemService("camera")
-            for cam_id in java_items(manager.getCameraIdList()):
+            ids = java_items(manager.getCameraIdList())
+            lines.append("camera ids: " + ", ".join(str(i) for i in ids) + f" ({len(ids)} total)")
+            for cam_id in ids:
                 try:
                     lines.append(self.camera_line(manager, cam_id))
                 except Exception as e:
@@ -1003,13 +1010,46 @@ class RoundCamVivoPlugin(BasePlugin):
             lines.append(f"cameras: {e}")
         return " | ".join(lines) if lines else "cameras: not available"
 
+    def physical_details(self, chars, pids) -> str:
+        """Что видно внутри логической камеры: фокусные и зум каждого физического модуля.
+
+        По этому решается вопрос про телевик: перископ Vivo X300 — это 70 мм эквивалента,
+        его физическая фокусная сильно больше 6,25 мм у основного модуля. Если список пуст
+        или вызов падает, приложение не может переключиться на перископ — кнопка 3× остаётся
+        цифровым кропом."""
+        out = []
+        for pid in pids[:4]:
+            try:
+                pc = chars.getPhysicalCameraCharacteristics(pid)
+                d = []
+                pf = [float(v) for v in java_items(
+                    pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_FOCAL_LENGTHS")))]
+                if pf:
+                    d.append("focal=" + "/".join(f"{v:g}" for v in pf) + "mm")
+                pa = [float(v) for v in java_items(
+                    pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_APERTURES")))]
+                if pa:
+                    d.append("f/" + "/".join(f"{v:g}" for v in pa))
+                try:
+                    rz = pc.get(static_field(CAMERA_CHARS, "CONTROL_ZOOM_RATIO_RANGE"))
+                    d.append(f"zoom={float(rz.getLower()):.2f}-{float(rz.getUpper()):.1f}x")
+                except Exception:
+                    pass
+                po = int_list(pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
+                d.append("ois=" + ("on" if OPTICAL_ON in po else "-"))
+                out.append(f"cam {pid}: " + ", ".join(d))
+            except Exception as e:
+                out.append(f"cam {pid}: {one_line(e, 70)}")
+        return "; ".join(out)
+
     def camera_line(self, manager, cam_id) -> str:
         chars = manager.getCameraCharacteristics(cam_id)
-        physical = []
+        pids, physical, phys_err = [], [], ""
         try:
-            physical = [str(pid) for pid in java_items(chars.getPhysicalCameraIds())]
-        except Exception:
-            pass
+            pids = list(java_items(chars.getPhysicalCameraIds()))
+            physical = [str(pid) for pid in pids]
+        except Exception as e:
+            phys_err = f"physical=error ({one_line(e, 70)})"
         parts = []
         facing = jnum(chars.get(static_field(CAMERA_CHARS, "LENS_FACING")))
         parts.append("front" if facing == LENS_FACING_FRONT else "back")
@@ -1036,8 +1076,12 @@ class RoundCamVivoPlugin(BasePlugin):
                      + ("/preview" if STAB_PREVIEW in modes else ""))
         ois = int_list(chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
         parts.append("ois=" + ("on" if OPTICAL_ON in ois else "-"))
-        if physical:
-            parts.append("physical=" + ",".join(physical))
+        parts.append(phys_err if phys_err else
+                     "physical=" + (",".join(physical) if physical else "none"))
+        if pids:
+            details = self.physical_details(chars, pids)
+            if details:
+                parts.append(details)
         parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
         return f"camera {cam_id}: " + ", ".join(parts)
 
@@ -1249,9 +1293,43 @@ class RoundCamVivoPlugin(BasePlugin):
         return None, None
 
     def apply_request_stabilization(self, builder):
-        """Стабилизация в билдер запроса камеры: только тыл, один раз на открытие камеры."""
+        """Стабилизация в билдер запроса камеры.
+
+        CameraX зовёт createCaptureRequest на каждый кадр (в журнале 3.1 — ~30 вызовов в
+        секунду, интервал ~33 мс), поэтому горячий путь должен быть дешёвым: план и
+        упакованные значения считаем один раз на открытие камеры, дальше только builder.set().
+        Стабилизация держится именно благодаря этому: ключи живут только в том билдере,
+        который ушёл в сессию."""
         if builder is None or self.stab_fail:
             return
+        if self.stab_plan is NO_PLAN:
+            return
+        if self.stab_plan is not None:
+            # раз в полсекунды проверяем, что кружок ещё открыт: чужие камеры не трогаем
+            if now() - self.stab_check_at > STAB_RECHECK:
+                self.stab_check_at = now()
+                if (not self.ctx and self.active is None) or \
+                        (self.active is not None and is_closed(self.active)):
+                    self.stab_summary()
+                    return
+                try:  # план посчитан под эту камеру: если за это время переключились — пересчитаем
+                    if is_front(self.session()) != self.stab_front:
+                        self.stab_plan = None
+                        return
+                except Exception:
+                    pass
+            for key, obj in self.stab_plan:
+                try:
+                    builder.set(key, obj)
+                except Exception as e:
+                    self.stab_fail = True
+                    self.log_once("device-fail-hot", f"stabilization: the camera refused the keys "
+                                                     f"({one_line(e, 100)})")
+                    return
+            self.stab_sets += 1
+            return
+
+        # ---------- план ещё не посчитан: дорогой путь, один раз на открытие камеры ----------
         if not self.get_setting("force_stab", True):
             return
         if not self.ctx and (self.active is None or is_closed(self.active)):
@@ -1262,6 +1340,7 @@ class RoundCamVivoPlugin(BasePlugin):
         if is_front(session) and (self.get_setting("front_no_stab", False)
                                   or not self.get_setting("front_stab_keys", False)):
             self.log_once("device-front", "stabilization: the front camera is left to CameraX")
+            self.stab_plan = NO_PLAN
             return
         chars = self.camera_characteristics()
         if chars is None:
@@ -1270,40 +1349,47 @@ class RoundCamVivoPlugin(BasePlugin):
         plan, text = self.request_stab_plan(chars)
         if plan is None:
             self.log_once("device-none", "stabilization: the rear camera offers no stabilization mode")
+            self.stab_plan = NO_PLAN
             return
-        # CameraX пересобирает запрос и зовёт createCaptureRequest снова, а ключи живут только
-        # в том билдере, который ушёл в сессию: пишем в каждый, логируем первый раз.
-        written = []
+        self.stab_front = is_front(session)
+        items = []
         for key, value, label in plan:
+            obj = boxed(value)
             try:
-                obj = boxed(value)
                 builder.set(key, obj)
             except Exception as e:
-                self.stab_fail = True  # камера отказала один раз — больше не пробуем, чтобы не тормозить
+                self.stab_fail = True  # камера отказала — больше не пробуем, чтобы не тормозить кадры
                 self.log_once(f"device-fail-{label}", f"stabilization: the camera refused {label} "
                                                       f"({one_line(e, 100)})")
-                break
+                return
             try:
-                got = builder.get(key)
+                got = builder.get(key)  # проверка типа значения — только на первом запросе
                 holds = java_type_name(got) if got is not None else "nothing"
             except Exception as e:
                 holds = f"unreadable ({one_line(e, 60)})"
             self.log_once(f"device-set-{label}",
                           f"stabilization: {label} written as {java_type_name(obj)}, the request holds {holds}")
-            written.append(label)
-        if len(written) == len(plan):
-            # stab_sets — сколько запросов камеры получили ключи: по нему видно, зовёт ли
-            # CameraX createCaptureRequest снова (bind_end вызывается раньше, поэтому там счётчик мёртвый)
-            self.stab_sets += 1
-            self.log_msg(f"stabilization: keys in capture request #{self.stab_sets}")
-            if not self.stab_written:
-                self.stab_written = True
-                self.log_msg("stabilization: " + text)
-                if self.ctx:
-                    self.ctx[-1]["applied"].add(text)
-        elif written:
-            self.log_once("device-part", "stabilization: only " + ", ".join(written)
-                          + " reached the capture request")
+            items.append((key, obj))
+        self.stab_plan = items
+        self.stab_check_at = now()
+        self.stab_sets = 1
+        if not self.stab_written:
+            self.stab_written = True
+            self.log_msg("stabilization: keys in capture request #1; CameraX rebuilds the request "
+                         "every frame, the later writes are silent")
+            self.log_msg("stabilization: " + text)
+            if self.ctx:
+                self.ctx[-1]["applied"].add(text)
+
+    def stab_summary(self):
+        """Итог по ключам, когда камера закрылась: одна строка вместо сотен, как было в 3.1."""
+        n = self.stab_sets
+        self.stab_plan = None
+        self.stab_written = False
+        self.stab_sets = 0
+        if n:
+            self.log_msg(f"stabilization: the keys went into {n} capture request"
+                         + ("" if n == 1 else "s") + " while the camera was open")
 
     def inject_stabilization(self, builder):
         """Стабилизация для превью, которое сейчас соберётся. Камеру не опознали — не трогаем."""
@@ -1348,6 +1434,8 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_written = False
         self.stab_fail = False
         self.stab_sets = 0
+        self.stab_plan = None
+        self.stab_check_at = 0.0
         self.ctx.append({"s": session, "t0": now(), "applied": set()})
 
     def bind_end(self, session):
@@ -1506,6 +1594,7 @@ class RoundCamVivoPlugin(BasePlugin):
             return
         try:
             if is_closed(t["s"]):
+                self.stab_summary()
                 self.stop_watch(key, "camera closed")
                 if self.active is not None and self.active.hashCode() == key:
                     self.active = None  # не держим в памяти ни камеру, ни экран записи
