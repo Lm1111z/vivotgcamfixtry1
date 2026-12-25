@@ -1,5 +1,18 @@
 # Изменения
 
+## 2.4 — хук createCaptureRequest доходит до реализации
+
+В журнале 2.3: `hooks 11 of 12, missing: createCaptureRequest` — ключи ни разу не записались.
+`CameraDevice` — абстрактный класс, метод в нём только объявлен; вызовы уходят в
+`android.hardware.camera2.impl.CameraDeviceImpl`.
+
+- `IMPL_CLASSES = {CAMERA_DEVICE: ("android.hardware.camera2.impl.CameraDeviceImpl",)}` и
+  `find_method()` сначала смотрит в реализацию, затем в сам класс; `setAccessible` больше не
+  роняет поиск.
+- Регистрация хуков логирует причину отказа (`not found in …` / `was refused`), а не только список
+  отсутствующих имён.
+- Версия 2.4.
+
 ## 2.3 — стабилизация как в Camera2-пути приложения: оптика вместо электроники
 
 Пользователь проверил: в Camera2-режиме приложения стабилизация идеальная. В исходниках

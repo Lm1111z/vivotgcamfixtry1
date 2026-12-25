@@ -19,7 +19,7 @@ __description__ = (
     "open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "2.3"
+__version__ = "2.4"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -138,14 +138,26 @@ def java_class(name):
     return k
 
 
+# Методы объявлены в публичном абстрактном классе, а выполняются в скрытой реализации.
+# Хук на абстрактное объявление вызовы не перехватывает, поэтому сначала ищем в реализации.
+IMPL_CLASSES = {
+    CAMERA_DEVICE: ("android.hardware.camera2.impl.CameraDeviceImpl",),
+}
+
+
 def find_method(cls_name, method_name, nparams=0):
-    try:
-        for m in java_class(cls_name).getDeclaredMethods():
-            if m.getName() == method_name and m.getParameterCount() == nparams:
-                m.setAccessible(True)
-                return m
-    except Exception:
-        pass
+    """Метод по имени и числу параметров: сначала в реализации, потом в самом классе."""
+    for name in IMPL_CLASSES.get(cls_name, ()) + (cls_name,):
+        try:
+            for m in java_class(name).getDeclaredMethods():
+                if m.getName() == method_name and m.getParameterCount() == nparams:
+                    try:
+                        m.setAccessible(True)
+                    except Exception:
+                        pass
+                    return m
+        except Exception:
+            continue
     return None
 
 
@@ -671,9 +683,14 @@ class RoundCamVivoPlugin(BasePlugin):
             ref = None
             try:
                 method = find_method(cls, name, nparams)
-                ref = self.hook_method(method, hook) if method is not None else None
+                if method is None:
+                    self.log_msg(f"hook {name}: not found in {cls}")
+                else:
+                    ref = self.hook_method(method, hook)
+                    if ref is None:
+                        self.log_msg(f"hook {name}: the method was found, but the hook was refused")
             except Exception as e:
-                self.log_msg(f"{name}: {e}")
+                self.log_msg(f"hook {name}: {one_line(e, 160)}")
             if ref is None:
                 absent.append(name)
             else:
