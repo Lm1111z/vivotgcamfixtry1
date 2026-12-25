@@ -19,7 +19,7 @@ __description__ = (
     "open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "1.9"
+__version__ = "2.0"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -585,6 +585,7 @@ class CaptureKeyHook(MethodHook):
 
     def before_hooked_method(self, param):
         try:
+            self.plugin.note_capture_call()
             self.plugin.inject_capture_keys(param)
         except Exception as e:
             self.plugin.log_once("capture-err", f"capture request: {e}")
@@ -653,6 +654,9 @@ class RoundCamVivoPlugin(BasePlugin):
         self.selector_at = 0.0
         self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
         self.req_off = False      # ключи в запрос камеры больше не впрыскиваем (камера их не приняла)
+        self.key_tries = 0        # сколько set-вызовов уже тронули на это открытие камеры
+        self.key_written = False  # мы вообще что-то писали в запрос
+        self.capture_seen = False # хук запросов камеры уже срабатывал в этом сеансе
 
     def on_plugin_load(self):
         self.clear_state()
@@ -1186,6 +1190,18 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception:
             return False
 
+    def note_capture_call(self):
+        """Одна строка в журнал, когда мы впервые увидели запросы камеры кружка.
+
+        Без неё непонятно, работает ли хук вообще: если строки нет — CameraX собирает запрос
+        каким-то другим путём, и впрыскивать некуда."""
+        if self.capture_seen:
+            return
+        if not self.ctx and self.active is None:
+            return
+        self.capture_seen = True
+        self.log_msg("stabilization: the plugin sees the round camera's capture requests")
+
     def inject_capture_keys(self, param):
         """Ключи стабилизации в строящийся запрос камеры (вызывается из хука CaptureKeyHook).
 
@@ -1199,8 +1215,8 @@ class RoundCamVivoPlugin(BasePlugin):
             return
         if not self.get_setting("force_stab", True) or not self.get_setting("req_stab", True):
             return
-        if not self.ctx:
-            return  # впрыскиваем только пока собирается превью, в записи не лезем
+        if not self.ctx and (self.active is None or is_closed(self.active)):
+            return  # кружок не открывается и не открыт — чужие камеры не трогаем
         session = self.session()
         if session is None:
             return
@@ -1208,11 +1224,10 @@ class RoundCamVivoPlugin(BasePlugin):
             # фронталка в 1.8 падала: её стабилизацию оставляем родному пути CameraX
             self.log_once("capture-front", "stabilization: front camera keeps the CameraX path, no request keys")
             return
-        c = self.ctx[-1]
-        tries = c.get("keys", 0)
-        if tries >= REQUEST_KEY_TRIES:
+        if self.key_tries >= REQUEST_KEY_TRIES:
+            self.log_once("capture-cap", f"stabilization: {REQUEST_KEY_TRIES} request writes per camera open is the limit")
             return
-        c["keys"] = tries + 1
+        self.key_tries += 1
         chars = self.camera_characteristics()
         if chars is None:
             self.log_once("capture-cam", "stabilization: camera is not identified for the capture request")
@@ -1240,6 +1255,7 @@ class RoundCamVivoPlugin(BasePlugin):
                     self.put_request_key(builder, ois_key, OPTICAL_ON, facing,
                                          f"stabilization: optical stabilization put into the {facing} "
                                          f"capture request", tag="ois")
+            self.key_written = True
             if self.ctx:
                 self.ctx[-1]["applied"].add("stabilization in the request")
         finally:
@@ -1255,6 +1271,8 @@ class RoundCamVivoPlugin(BasePlugin):
             self.log_once(f"capture-{tag}-fail-{facing}",
                           f"stabilization: the {facing} camera refused {tag} ({one_line(e, 100)})")
             return False
+        finally:
+            pass
 
     def inject_stabilization(self, builder):
         """Стабилизация для превью, которое сейчас соберётся. Камеру не опознали — не трогаем."""
@@ -1295,6 +1313,8 @@ class RoundCamVivoPlugin(BasePlugin):
     # ---------- открытие и закрытие камеры ----------
     def bind_begin(self, session):
         self.active = session
+        self.key_tries = 0
+        self.key_written = False
         self.ctx.append({"s": session, "t0": now(), "applied": set()})
 
     def bind_end(self, session):
@@ -1303,7 +1323,7 @@ class RoundCamVivoPlugin(BasePlugin):
             if is_closed(session):
                 return
             who = "seamless mode, " if is_dual(session) else f"#{self.track(session)} "
-            if c is not None and c.get("keys") and get_field(session, "camera") is None:
+            if self.key_written and get_field(session, "camera") is None:
                 self.req_off = True
                 self.log_msg("stabilization: the camera did not open with the request keys, "
                              "the request path is off until the plugin is reloaded")
