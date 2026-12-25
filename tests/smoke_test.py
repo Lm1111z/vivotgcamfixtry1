@@ -102,6 +102,22 @@ def jint(v):
     return int(v)
 
 
+class FakeParam:
+    """Stand-in for Chaquopy's hooked-method parameter object."""
+
+    def __init__(self, *args):
+        self.args = list(args)
+        self.result = None
+        self._has_result = False
+
+    def setResult(self, value):  # noqa: N802 - Java naming
+        self.result = value
+        self._has_result = True
+
+    def getResult(self):
+        return self.result
+
+
 _module("android_utils", copy_to_clipboard=lambda *_: None,
         run_on_ui_thread=lambda *_: None)
 _module("base_plugin", BasePlugin=BasePlugin, MethodHook=MethodHook)
@@ -131,7 +147,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "1.6"
+    assert mod.__version__ == "1.7"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -149,6 +165,7 @@ def main():
         "tele_stop": False,
         "uw_720p": False,
         "dual_force": False,
+        "stab_over_dual": True,
         "watchdog": True,
         "defer_sweep": True,
     }
@@ -165,6 +182,26 @@ def main():
     # seamless switching: as in the app by default, not "always off"
     assert plugin.dual_mode() == mod.DUAL_AS_APP
     assert plugin.dual_force() is False
+
+    # stabilization wins over seamless: the app disables stabilization in dual mode,
+    # so the round camera must get a single camera while stabilization is on
+    assert plugin.stab_over_dual() is True
+    hook = mod.DualAvailableHook(plugin)
+    param = FakeParam()
+    hook.before_hooked_method(param)
+    assert param.result is False
+    assert any("seamless switching is off" in line for line in plugin.journal)
+
+    # ...unless the user asks for seamless switching
+    plugin.settings = {"stab_over_dual": False}
+    assert plugin.stab_over_dual() is False
+    param = FakeParam()
+    hook.before_hooked_method(param)
+    assert param.result is None
+    # ...or turns stabilization off altogether
+    plugin.settings = {"force_stab": False}
+    assert plugin.stab_over_dual() is False
+    plugin.settings = {}
 
     # watchdog / sweep paths with no camera open
     assert plugin.defer_sweep() is False
@@ -204,9 +241,9 @@ def main():
     assert "isRoundDualAvailable" in names
     assert "getCameraStabilization" in names
     assert plugin.absent == ()
-    assert any("version 1.6" in line for line in plugin.journal)
-    assert any("stabilization forced via Camera2Interop" in line for line in plugin.journal)
-    assert any("seamless switching as in the app" in line for line in plugin.journal)
+    assert any("version 1.7" in line for line in plugin.journal)
+    assert any("stabilization forced (CameraX native" in line for line in plugin.journal)
+    assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
     assert any("camera type:" in line for line in plugin.journal)
     assert any("app stabilization setting:" in line for line in plugin.journal)
