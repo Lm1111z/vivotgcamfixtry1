@@ -171,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.10"
+    assert mod.__version__ == "3.11"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -191,7 +191,10 @@ def main():
         "rear_no_60": False,
         "tele_stop": False,
         "tele_lift": True,    # 3.9: on by default, otherwise 4.0 never gets tested
-        "result_probe": False,  # an extra hook on a foreign class stays opt-in after the 3.7 crash
+        # 3.11: on by default. Three journals came with the readout off because the user cannot
+        # reach the settings screen; without it 4.0 cannot be answered at all. The safety net is
+        # the probe_live marker, not the default (see the unfinished-run test below).
+        "result_probe": True,
         "uw_720p": False,
         "dual_force": False,
         "stab_over_dual": True,
@@ -385,17 +388,71 @@ def main():
     plugin.journal = []
     plugin.zoom_session_key = None
     plugin.zoom_last_ask = 2.96
-    req.ratio = 2.97 * (1.0 + mod.TELE_LIFT)
+    plugin.lift_step = 0
+    req.ratio = plugin.lift_target()          # 3.33x on step 0
     plugin.observe_repeating(req)
     assert any("the camera is told 3.33x, although the app asked 2.96x: the plugin lifted it" in line
                for line in plugin.journal), plugin.journal
-    assert plugin.zoom_session_max == 2.97 * (1.0 + mod.TELE_LIFT)
+    assert plugin.zoom_session_max == 2.97 * mod.LIFT_LADDER[0]
+    plugin.journal = []
+    plugin.lift_step = 1                      # attribution follows the step, not the constant
+    plugin.zoom_session_key = None
+    req.ratio = plugin.lift_target()
+    plugin.observe_repeating(req)
+    assert any("the camera is told 3.71x, although the app asked 2.96x: the plugin lifted it" in line
+               for line in plugin.journal), plugin.journal
+    plugin.lift_step = 0
 
     # the lens probe: off by default, and it never tries twice after a refusal
     plugin.probe_ref, plugin.key_lens, plugin.key_ratio = None, None, None
     plugin.settings["result_probe"] = False
     plugin.arm_lens_probe(_Any())
     assert plugin.probe_ref is None and plugin.journal[-1].find("lens:") < 0
+    # 3.11: with the setting at its default the probe arms itself — no settings screen needed
+    plugin.settings.pop("result_probe", None)
+    plugin.probe_ref, plugin.lens_probe_state = None, None
+    plugin.find_capture_callback = lambda clazz: _Any()
+    saved_field = mod.static_field
+    mod.static_field = lambda cls_name, name: "zoom-key" if name == "CONTROL_ZOOM_RATIO" else _Any()
+
+    class _Callback:
+        def getClass(self):
+            return _Any()
+
+    class _Result:
+        def __init__(self, module, ratio):
+            self.module, self.ratio = module, ratio
+
+        def get(self, key):
+            return self.ratio if key == "zoom-key" else self.module
+
+    plugin.arm_lens_probe(_Callback())
+    assert plugin.probe_ref is not None and plugin.probe_ref is not False, plugin.probe_ref
+    assert any("callback class" in line for line in plugin.journal), plugin.journal
+    assert plugin.settings.get("probe_live")            # метка «сессия не закрыта» поставлена
+    # и снимается, когда камера закрылась сама
+    plugin.settings["probe_live"] = 0
+    plugin.probe_ref, plugin.lens_probe_state, plugin.probe_blocked = None, None, False
+    # 3.11 страховка: прошлый запуск оставил открытую камеру -> в этом запуске не подписываемся
+    plugin.settings["probe_live"] = mod.now()
+    plugin.journal = []
+    plugin.on_plugin_load()
+    assert plugin.probe_blocked is True
+    assert any("previous run left an open camera" in line for line in plugin.journal), plugin.journal
+    assert plugin.settings["probe_live"] == 0           # метка сброшена, дальше как обычно
+    plugin.arm_lens_probe(_Callback())
+    assert plugin.probe_ref is None                     # и подписки нет
+    plugin.probe_blocked = False
+    plugin.journal = []
+    plugin.settings["probe_live"] = mod.now() - 4000.0   # старая метка — не краш, а просто давний запуск
+    plugin.on_plugin_load()
+    assert plugin.probe_blocked is False
+    mod.static_field = saved_field
+    # on_plugin_load чистит состояние — вернём то, на что смотрят следующие проверки
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.tele_pid, plugin.tele_ratio, plugin.lift_step = "3", 2.97, 0
+    plugin.lift_locked, plugin.lift_maxed, plugin.lift_stuck = False, False, 0
+    plugin.probe_logged, plugin.lens_last, plugin.lens_range = 0, None, {}
 
     class _Callback:
         def getClass(self):
@@ -420,6 +477,18 @@ def main():
     plugin.arm_lens_probe(_Callback())
     assert plugin.probe_ref is not None and plugin.probe_ref is not False
     assert any("watches the capture results" in line for line in plugin.journal), plugin.journal
+    # 3.11: an off-target frame is not evidence about the lift, so it must not move the ladder
+    plugin.journal, plugin.lens_last, plugin.lens_range = [], None, {}
+    plugin.lift_step, plugin.lift_stuck, plugin.lift_locked = 0, 0, False
+    plugin.zoom_session_min = plugin.zoom_session_max = 3.33
+    for _ in range(mod.LIFT_PATIENCE):
+        plugin.observe_capture_result(_Result("2", 6.0))    # the user pinched to 6x on cam 0
+    assert plugin.lift_step == 0 and plugin.lift_stuck == 0, (plugin.lift_step, plugin.lift_stuck)
+    plugin.journal = []
+    for _ in range(mod.LIFT_PATIENCE):
+        plugin.observe_capture_result(_Result("2", None))   # no ratio in the result, session says 3.33
+    assert plugin.lift_step == 1, plugin.lift_step          # so the observer is trusted
+    plugin.lift_step, plugin.lift_stuck, plugin.lift_locked = 0, 0, False
     plugin.journal, plugin.lens_last, plugin.lens_range = [], None, {}
     plugin.observe_capture_result(_Result("2", 1.0))
     plugin.observe_capture_result(_Result("2", 2.96))     # same module: no second line
@@ -452,6 +521,29 @@ def main():
     assert any("between 1.00x and 2.96x" in line and "cam 3" in line
                and "stayed below that point" in line for line in plugin.journal), plugin.journal
     assert plugin.zoom_min is None and plugin.zoom_max is None  # counted once
+    plugin.journal = []
+    plugin.zoom_logged, plugin.zoom_min, plugin.zoom_max, plugin.nudge_sets = 3, 1.0, 6.0, 12
+    plugin.zoom_printed = 3
+    plugin.zoom_session_min = plugin.zoom_session = 1.0
+    plugin.zoom_session_max = 3.33
+    plugin.zoom_summary()
+    # 3.11: the journal has to say which step the ladder is on and how it ended
+    plugin.journal = []
+    plugin.zoom_logged, plugin.zoom_min, plugin.zoom_max, plugin.nudge_sets = 2, 1.0, 2.96, 3
+    plugin.zoom_printed = 2
+    plugin.zoom_session_min = plugin.zoom_session_max = plugin.zoom_session = 3.33
+    plugin.lift_locked = True
+    plugin.zoom_summary()
+    assert any("the lift stopped climbing at 3.33x, where the HAL switched" in line
+               for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.lift_locked, plugin.lift_maxed = False, True
+    plugin.zoom_logged, plugin.zoom_min, plugin.zoom_max, plugin.nudge_sets = 2, 1.0, 2.96, 3
+    plugin.zoom_printed = 2
+    plugin.zoom_summary()
+    assert any("the lift ran out of steps at 3.33x without a switch" in line
+               for line in plugin.journal), plugin.journal
+    plugin.lift_maxed = False
     plugin.journal = []
     plugin.zoom_logged, plugin.zoom_min, plugin.zoom_max, plugin.nudge_sets = 3, 1.0, 6.0, 12
     plugin.zoom_printed = 3
@@ -525,7 +617,8 @@ def main():
     # mode even with the switch off (and hooking set() on it crashed natively back in 2.x).
     plugin.journal, plugin.logged_once = [], set()
     plugin.tele_pid, plugin.tele_ratio = "3", 2.97
-    target = 2.97 * (1.0 + mod.TELE_LIFT)
+    plugin.lift_step, plugin.lift_locked, plugin.lift_maxed = 0, False, False
+    target = plugin.lift_target()          # 3.33x: первая ступень лесенки, а не константа
     plugin.reach_on, plugin.reach_off, plugin.reach_front, plugin.nudge_sets = False, False, False, 0
     plugin.reach_check_at = mod.now()      # состояние задаём руками, как это делает hot path
 
@@ -581,6 +674,109 @@ def main():
     assert len(asked) == 6, asked
     assert "1.00x (slider)" in asked[0] and "2.96x (slider)" in asked[-1]
     assert plugin.zoom_min == 1.0 and plugin.zoom_max == 2.96
+    plugin.clear_state()
+
+    # 3.11: the lift is a ladder, not a constant. 3.9 and 3.10 journals: 3.33x really reaches
+    # the session ("the camera is told 3.33x", 296 lifted requests) and the telephoto is still
+    # missing, so Vivo's switch point is higher and has to be searched, not guessed.
+    plugin.clear_state()
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    assert abs(plugin.lift_target() - 2.97 * mod.LIFT_LADDER[0]) < 0.001
+    assert len(mod.LIFT_LADDER) == 5 and mod.LIFT_LADDER[0] == 1.12
+    # lifted_zoom follows the current step
+    plugin.reach_on, plugin.reach_off, plugin.reach_front, plugin.nudge_sets = True, False, False, 0
+    plugin.reach_check_at = mod.now()
+    assert abs(plugin.lifted_zoom(2.96) - plugin.lift_target()) < 0.01
+    plugin.lift_step = 2
+    assert abs(plugin.lifted_zoom(2.96) - 2.97 * mod.LIFT_LADDER[2]) < 0.01
+    assert plugin.lifted_zoom(2.97 * mod.LIFT_LADDER[2]) is None    # already at the step
+    # 3.11 guard: the corridor stays narrow. A step of 5.05x must not drag the user's own 4x
+    # pinch up to 5.05x — the ladder changes what is sent for a 3x aim, not when the plugin acts.
+    plugin.reach_on, plugin.reach_off, plugin.reach_front = True, False, False
+    plugin.reach_check_at = mod.now()
+    for step in range(len(mod.LIFT_LADDER)):
+        plugin.lift_step = step
+        plugin.nudge_sets = 0
+        assert abs(plugin.lifted_zoom(2.96) - 2.97 * mod.LIFT_LADDER[step]) < 0.01
+        assert plugin.nudge_sets == 1
+        assert plugin.lifted_zoom(4.0) is None          # an intentional pinch above the stop
+        assert plugin.nudge_sets == 1
+        assert plugin.lifted_zoom(2.54) is None         # a pinch, not a shot at the telephoto
+    plugin.lift_step = 0
+    # patience: nothing changes until LIFT_PATIENCE results say the same module is still streaming
+    plugin.lift_step, plugin.lift_stuck = 0, 0
+    plugin.journal = []
+    for _ in range(mod.LIFT_PATIENCE - 1):
+        plugin.lift_step_up("2")
+    assert plugin.lift_step == 0 and plugin.journal == []
+    plugin.lift_step_up("2")
+    assert plugin.lift_step == 1
+    assert any("the HAL stayed on module 2 for" in line and "the plugin tries 3.71x" in line
+               for line in plugin.journal), plugin.journal
+    # the top of the ladder is a finding, not a silent stop
+    plugin.journal = []
+    plugin.lift_step = len(mod.LIFT_LADDER) - 1
+    plugin.lift_stuck = 0
+    for _ in range(mod.LIFT_PATIENCE):
+        plugin.lift_step_up("2")
+    assert plugin.lift_maxed is True and plugin.lift_step == len(mod.LIFT_LADDER) - 1
+    assert any("not what picks the lens here" in line for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.lift_step_up("2")
+    assert plugin.journal == []                     # nothing to escalate any more
+    # a locked switch freezes the step for good
+    plugin.lift_maxed, plugin.lift_locked, plugin.lift_step, plugin.lift_stuck = False, False, 0, 0
+    plugin.journal = []
+    for _ in range(mod.LIFT_PATIENCE):
+        plugin.lift_step_up("2")
+    assert plugin.lift_step == 1
+    plugin.lift_locked = True
+    plugin.lift_stuck = 0
+    plugin.journal = []
+    for _ in range(mod.LIFT_PATIENCE):
+        plugin.lift_step_up("2")
+    assert plugin.lift_step == 1 and plugin.journal == []
+    plugin.clear_state()
+
+    # 3.11: the ladder moves during a recording, so the summary has to show the whole path and
+    # the attribution has to follow the value that was actually sent, not the current step
+    plugin.clear_state()
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]   # observe_repeating смотрит на кружок
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.reach_on, plugin.reach_off, plugin.reach_front = True, False, False
+    plugin.reach_check_at = mod.now()
+    assert abs(plugin.lifted_zoom(2.96) - 3.33) < 0.01
+    plugin.lift_step = 3
+    assert abs(plugin.lifted_zoom(2.96) - 5.05) < 0.01
+    assert (round(plugin.lift_sent_min, 2), round(plugin.lift_sent_max, 2)) == (3.33, 5.05)
+    plugin.zoom_logged, plugin.zoom_min, plugin.zoom_max, plugin.zoom_printed = 2, 1.0, 2.96, 2
+    plugin.zoom_session_key, plugin.zoom_session_min, plugin.zoom_session_max = None, 1.0, 5.05
+    plugin.zoom_summary()
+    assert any("the plugin lifted 2 requests to 3.33x, then up to 5.05x (the current step is 5.05x)"
+               in line for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    # a session value from the previous step is still the plugin's doing
+    plugin.zoom_session_logged = 0
+    plugin.zoom_last_ask = 2.96
+    plugin.lift_sent = 3.33
+    class _Req2:
+        def __init__(self, ratio):
+            self.ratio = ratio
+
+        def get(self, key):
+            return self.ratio
+    saved_static = mod.static_field
+    mod.static_field = lambda cls_name, name: "zoom-key"
+    plugin.lift_step = 4                      # current target 5.94x, but 3.33x was what we sent
+    plugin.observe_repeating(_Req2(3.33))
+    assert any("although the app asked 2.96x: the plugin lifted it" in line
+               for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.zoom_session_logged = 0
+    plugin.zoom_session_key = None
+    plugin.observe_repeating(_Req2(7.4))      # neither ask nor our value -> animation lag, not us
+    assert any("this is not the plugin" in line for line in plugin.journal), plugin.journal
+    mod.static_field = saved_static
     plugin.clear_state()
 
     # the switch is re-read on the hot path and announced once it takes effect
@@ -796,7 +992,9 @@ def main():
                "module readout", "the plugin lifted it", "def physical_lines",
                "result_probe", "lens map:", "LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID",
                "this is not the plugin", "round_cam_vivo_probe", "TELE_BAND = 0.92",
-               "the lift switch is on", "toggle_lens_probe",
+               "the lift switch is on", "toggle_lens_probe", "LIFT_LADDER", "def lift_step_up",
+               "the plugin tries", "not what picks the lens here", "found the switch point",
+               "probe_live", "previous run left an open camera", "callback class",
                "def observe_zoom", "def maybe_refresh_reach",
                "def zoom_gate", "def lifted_zoom", "def arm_lens_probe", "def zoom_summary",
                "com.exteragram.messenger.camera.CameraLensSwitcher",
@@ -811,28 +1009,34 @@ def main():
     assert any("the lens readout can be turned on from the app menu" in line
                for line in plugin.journal), plugin.journal
     journal_before = list(plugin.journal)   # ниже журнал чистится, а строки загрузки ещё нужны
+    # 3.11: the tap flips whatever is in effect now — with the default on, the first tap turns it off
     plugin.journal = []
-    plugin.probe_ref, plugin.lens_probe_forced, plugin.settings["result_probe"] = False, False, False
+    plugin.probe_ref, plugin.lens_probe_state = "ref", None
+    plugin.settings["result_probe"] = True
     plugin.toggle_lens_probe()
-    assert plugin.lens_probe_forced is True and plugin.probe_ref is None
+    assert plugin.lens_probe_state is False and plugin.probe_ref is False
+    assert plugin.settings["result_probe"] is False
+    assert any("readout is turned off from the menu" in line for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.toggle_lens_probe()
+    assert plugin.lens_probe_state is True and plugin.probe_ref is None
     assert plugin.settings["result_probe"] is True
     assert any("readout is turned on from the menu" in line for line in plugin.journal), plugin.journal
-    plugin.toggle_lens_probe()
-    assert plugin.lens_probe_forced is False and plugin.probe_ref is False
-    assert any("readout is turned off from the menu" in line for line in plugin.journal)
     # подписка ставится из меню даже с выключенным тумблером настроек
     saved_field = mod.static_field
     mod.static_field = lambda cls_name, name: "zoom-key" if name == "CONTROL_ZOOM_RATIO" else _Any()
     plugin.probe_ref, plugin.find_capture_callback = None, lambda clazz: _Any()
-    plugin.lens_probe_forced = True
+    saved_field = mod.static_field
+    mod.static_field = lambda cls_name, name: "zoom-key" if name == "CONTROL_ZOOM_RATIO" else _Any()
+    plugin.lens_probe_state = True
     plugin.arm_lens_probe(_Callback())
     assert plugin.probe_ref is not None and plugin.probe_ref is not False, plugin.probe_ref
-    plugin.lens_probe_forced = False
-    plugin.probe_ref = None
+    plugin.lens_probe_state, plugin.probe_ref = None, None
+    mod.static_field = saved_field
     mod.static_field = saved_field
     plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.10" in line for line in plugin.journal)
+    assert any("version 3.11" in line for line in plugin.journal)
     # 3.9: the report names the installed app version — that is what 3.8 misread as R8 renaming
     assert any("app version unknown" in line or "app " in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
