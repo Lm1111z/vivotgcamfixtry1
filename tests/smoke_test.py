@@ -151,7 +151,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.5"
+    assert mod.__version__ == "3.6"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -325,6 +325,51 @@ def main():
     del plugin.camera_shape, plugin.characteristics_of
     plugin.camera_shape, plugin.characteristics_of = shape, chars_of
 
+    # 3.6: the repeating request shows the zoom the app really sends and the module the HAL picks
+    saved_field = mod.static_field
+    mod.static_field = lambda cls_name, name: "zoom-key" if name == "CONTROL_ZOOM_RATIO" else _Any()
+
+    class _CharsActive:
+        def getActivePhysicalId(self, request):  # noqa: N802
+            return "3" if request.get("zoom-key") > 2 else "2"
+
+    class _Request:
+        ratio = 1.0
+
+        def get(self, key):
+            return self.ratio
+
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.camera_characteristics = lambda: _CharsActive()
+    plugin.zoom_key, plugin.zoom_logged = None, 0
+    plugin.journal, plugin.logged_once = [], set()
+    req = _Request()
+    plugin.observe_repeating(req)
+    assert any("the session asks for 1.00x" in line and "module 2" in line for line in plugin.journal)
+    plugin.observe_repeating(req)  # same ratio + same module -> no new line
+    assert len([line for line in plugin.journal if "the session asks for" in line]) == 1
+    req.ratio = 3.0
+    plugin.observe_repeating(req)
+    assert any("the session asks for 3.00x" in line and "module 3" in line for line in plugin.journal)
+    req.ratio = None
+    plugin.observe_repeating(req)
+    assert any("no ratio (the app crops itself)" in line for line in plugin.journal)
+    # nothing is logged while no round camera is open
+    plugin.ctx = []
+    plugin.active = None
+    plugin.zoom_key = None
+    plugin.journal = []
+    req.ratio = 6.0
+    plugin.observe_repeating(req)
+    assert plugin.journal == [] and plugin.zoom_key is None
+    mod.static_field = saved_field
+    del plugin.camera_characteristics
+    plugin.clear_state()
+
+    # camera_line now returns the main line plus one line per sub-camera (3.5 cut cam 3 and cam 4
+    # off at the journal width)
+    assert mod.RoundCamVivoPlugin.log_msg.__code__.co_varnames[2] == "limit"
+
     # 3.5: the telephoto is identified by the field-of-view ratio, the way CameraLensStops does it
     cls = mod.RoundCamVivoPlugin
     # оптические форматы: 1/1.4" -> 11.43 мм, 1/1.95" -> 8.21 мм, 1/2.76" -> 5.80 мм диагонали
@@ -488,6 +533,10 @@ def main():
     # the per-set hook (which crashed the HAL) must stay gone; keys go in once per session instead
     assert ("android.hardware.camera2.CaptureRequest$Builder", "set", 2) not in registered
     assert ("android.hardware.camera2.CameraDevice", "createCaptureRequest", 1) in registered
+    # 3.6: the repeating request is where the app's real zoom lives
+    assert ("android.hardware.camera2.CameraCaptureSession", "setRepeatingRequest", 3) in registered
+    assert "android.hardware.camera2.impl.CameraCaptureSessionImpl" \
+        in mod.IMPL_CLASSES[mod.CAPTURE_SESSION]
     # the abstract class only declares the method; the hook has to reach CameraDeviceImpl
     assert "android.hardware.camera2.impl.CameraDeviceImpl" in mod.IMPL_CLASSES[mod.CAMERA_DEVICE]
     assert not hasattr(mod, "CaptureKeyHook")
@@ -505,7 +554,7 @@ def main():
     for needle in needles:
         assert needle in src, needle
     assert plugin.absent == ()
-    assert any("version 3.5" in line for line in plugin.journal)
+    assert any("version 3.6" in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)

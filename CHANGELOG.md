@@ -1,5 +1,27 @@
 # Изменения
 
+## 3.6 — замер настоящего зума: хук на CameraCaptureSession.setRepeatingRequest
+
+Журнал 3.5 дал `zoom: the request asks for 1.00x` один раз и ни разу больше, хотя зум меняли
+рукой. Причина: значение читалось в `createCaptureRequest` — это пустой шаблон, а CameraX пишет
+`CONTROL_ZOOM_RATIO` в уже собранный запрос. Кроме того `cam 3` и `cam 4` не влезли в журнал:
+`log_msg` режет строку на 280 символах.
+
+- Новый хук (13-й): `CameraCaptureSession.setRepeatingRequest(CaptureRequest, CaptureCallback,
+  Handler)` → `RepeatingRequestHook.before_hooked_method(param.args[0])`. `CameraCaptureSession`
+  абстрактный, поэтому в `IMPL_CLASSES` добавлен `android.hardware.camera2.impl.CameraCaptureSessionImpl`.
+- `observe_repeating(request)`: читает `CONTROL_ZOOM_RATIO` из реально уходящего запроса и
+  `CameraCharacteristics.getActivePhysicalId(request)` — модуль, которым HAL на него ответит.
+  Строка `zoom: the session asks for 3.00x → the HAL answers with module 3` печатается только при
+  смене пары (зум, модуль), максимум `ZOOM_LOG_MAX` раз за открытие и только пока кружок открыт
+  (`round_camera_open()`), чтобы не слушать чужие сессии.
+- `camera_line` возвращает `(главная_строка, [строки суб-модулей])`; `physical_lines()` печатает
+  каждый суб-модуль отдельной строкой, `log_msg` получил параметр `limit` (отчёт — 480).
+- Поведение камеры не меняется: ключи стабилизации те же, зум плагин по-прежнему не трогает.
+- Смоук-тест: регистрация 13-го хука, `CameraCaptureSessionImpl` в IMPL_CLASSES, дедупликация
+  (тот же зум + тот же модуль — одна строка), переход 1× → 3× → «нет ratio», тишина при
+  закрытом кружке.
+
 ## 3.5 — суб-камеры читаются правильно, телевик найден, добавлен мониторинг зума
 
 Журнал 3.4 показал `physical=2,3,4`: три физических модуля приложение видит — вывод 3.3 был
