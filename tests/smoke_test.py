@@ -171,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.15"
+    assert mod.__version__ == "3.16"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -1300,7 +1300,7 @@ def main():
     mod.static_field = saved_field
     plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.15" in line for line in plugin.journal)
+    assert any("version 3.16" in line for line in plugin.journal)
     # 3.14: состояние рычага размера обязано быть видно в журнале — иначе «не сработало» и
     # «не включено» неотличимы
     assert any("periscope size lever on" in line for line in plugin.journal), plugin.journal

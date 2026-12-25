@@ -1,97 +1,23 @@
 __id__ = "round_cam_vivo"
 __name__ = "Round Cam Fix (Vivo)"
 __description__ = (
-    "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X. Стабилизация работает: "
-    "плагин пишет в запрос камеры те же ключи, что и Camera2-путь самого приложения — оптическая "
-    "стабилизация включена, электронная выключена (проверено на Vivo X300, V2509A, Android 17: "
-    "кадр перестал дрожать). Кроме этого: бесшовное переключение камер больше не выключает "
-    "стабилизацию, кнопки зума остаются родными (телевик на своём месте), не открывшаяся камера "
-    "перезапускается сама, запись не замирает раз в 10 секунд. Это правка плагина Round Cam Fix "
-    "(Pixel) 1.2 для Vivo X300. Про зум: кнопки 0,7 / 1 / 3 оставлены родными, отдельного модуля 6× "
-    "на X300 нет. Перископ 3× (70 мм) приложению виден — журналы 3.4–3.6 показали его как модуль "
-    "cam 3 с оптическим отношением 2,97×, а по кнопке 3× приложение просит у камеры только 2,96×: "
-    "чуть меньше порога, поэтому телефон остаётся на основном сенсоре и кропает его — отсюда мыло. "
-    "С 3.11 плагин поднимает запрос лесенкой — 3,33 → 3,71 → 4,31 → 5,05 → 5,94× — и сам "
-    "останавливается, когда телефон начинает отвечать модулем 3 (в двух журналах подряд 3,33× ушёл "
-    "в сессию, а модуль не сменился: порог Vivo выше). Кнопки 0,7 / 1 / 3 и фронталку он не трогает, "
-    "и осознанный щипок выше 3,12× тоже. С 3.9 подъём включён по умолчанию, потому что два журнала "
-    "подряд показывали выключенный подъём и проверить 4.0 не удавалось. Подъём живёт на методе "
-    "самого приложения (CameraXSession.setZoomRatio): хук на framework-класс CaptureRequest$Builder "
-    "в 3.7 ронял exteraGram в безопасный режим. Вывод из журнала 3.8: в стоящей на телефоне сборке нет "
-    "ни CameraActiveLens, ни CameraLensSwitcher (исходники 13.1.1 не выкладывались, а в 13.2.2 эти "
-    "классы есть), поэтому спросить у приложения, каким модулем оно стримит, негде. За этим id плагин теперь "
-    "следит сам, в результатах съёмки — с 3.12 разобрав ключи (крат читается из запроса, модуль "
-    "и кроп из результата, отказ одного ключа больше не глушит другой; список тегов результата "
-    "печатается в журнал), и с 3.11 эта подписка включена по умолчанию: четыре журнала "
-    "подряд пришли без единой строки про модуль, потому что тумблер в настройках с телефона так и не "
-    "нашли. Выключить её можно одним тапом — пункт меню «Round Cam Fix: чтение модулей (вкл / выкл)»; "
-    "если прошлый запуск оставил камеру открытой, плагин сам отказывается от подписки на этот раз. "
-    "Журнал 3.12 наконец закрыл вопрос 4.0: телефон отвечал основным модулем на любой крат вплоть до "
-    "10×, ширик — до 1,68×, а перископ не появлялся ни при каком крате. Поэтому подъём кратности с "
-    "3.13 выключен по умолчанию — он только режет тот же сенсор сильнее и меняет кадр по кнопке 3×. "
-    "Осталась одна ветка: направить на перископ поток размера, который больше никто не умеет. Плагин "
-    "проверяет, есть ли в этой сборке такой API и есть ли такой размер у логической камеры, и печатает "
-    "ответ в журнал — по этой строке и решаем, пробовать четвёртый заход или закрывать тему. "
-    "Журнал 3.13 ответил: рычаг есть. Размеры 4096×3072 и 4096×2304 из всех модулей умеет только "
-    "перископ, и логическая камера их списокит — значит поток можно направить на cam 3 самим размером "
-    "кадра. С 3.14 плагин так и делает: пока приложение уже в коридоре телевика (потянули на 3× и "
-    "выше), ставит этот размер первым в списке размеров превью, который отдаёт само приложение. На 1× "
-    "и на фронталке список не трогается. Если телефон трижды ответит основным модулем на перископном "
-    "размере, рычаг закрывается сам. Кроме того плагин выписывает в журнал приватные ключи HAL (всё, "
-    "что лежит вне android.*): именно там производитель прячет переключатели линз, и если их нет — "
-    "четвёртая ветка закрыта без попытки. "
-    "Если обновить exteraGram до 13.2.2, там своя защита линз сама подталкивает "
-    "зум, и это стоит проверить отдельно. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
-    "Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и "
-    "сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и "
-    "камеры».\n\n"
-    "EN: Video message camera fix for Vivo X300 and other Camera X phones. Stabilization actually "
-    "works: the plugin writes the same keys into the camera request that the app's own Camera2 path "
-    "writes — optical stabilization on, electronic stabilization off (verified on the Vivo X300, "
-    "V2509A, Android 17: the preview stopped shaking). Also: seamless camera switching no longer "
-    "disables stabilization, the zoom buttons stay native, a camera that failed to open restarts by "
-    "itself, and recording does not freeze every "
-    "10 seconds. About zoom: the buttons stay 0.7 / 1 / 3 and the X300 has no 6x module. The 3x "
-    "periscope (70 mm) is visible to apps: the 3.4-3.6 journals found it as module cam 3 with an "
-    "optical ratio of 2.97x, while the 3x button only asks the camera for 2.96x - a hundredth below "
-    "the switch point, so the phone stays on the main sensor and crops it, which is the softness. "
-    "Since 3.11 the plugin lifts the request up a ladder — 3.33, 3.71, 4.31, 5.05, 5.94x — and stops "
-    "on its own once the camera answers with module 3 (in two journals in a row 3.33x reached the "
-    "session and the module stayed, so Vivo's switch point is higher). It does not add zoom buttons, "
-    "never touches the front camera, and leaves an intentional pinch above 3.12x alone. The lift was "
-    "on by default since 3.9, while 4.0 still had to be tested; the 3.12 journal settled that question "
-    "and since 3.13 the lift is off by default. The lift lives "
-    "on an app method (CameraXSession.setZoomRatio): the 3.7 hook on the framework class "
-    "CaptureRequest$Builder crashed exteraGram into safe mode. The decisive 3.8 finding: the installed "
-    "build contains neither CameraActiveLens nor CameraLensSwitcher (13.1.1 sources were never "
-    "published, while 13.2.2 has both classes), so the app cannot be asked which module it streams "
-    "with. The plugin now reads that "
-    "id from the capture results instead, and since 3.11 that readout is on by default: four "
-    "journals in a row came without a single line about the module, because the settings screen was "
-    "never found on the phone. One tap on the menu item “Round Cam Fix: lens readout on / off” turns "
-    "it back off, and if the previous run left the camera open the plugin skips the readout for this "
-    "run by itself. Updating exteraGram to 13.2.2 is worth testing on its own: that version has its own "
-    "lens guard that nudges the zoom the same way. "
-    "The 3.12 journal answered 4.0: module 2 served 0.76-10.00x, module 4 served 0.67-1.68x and the "
-    "periscope (module 3) never streamed, so on this build the requested ratio does not pick this "
-    "lens - lifting it only cropped the same sensor harder and shifted the 3x framing, which is why "
-    "the lift is off by default. The one lever left is a physical-camera stream at a size no other "
-    "module offers; the plugin now probes whether this build exposes such an API and whether the "
-    "logical camera lists such a size, and prints both answers in the journal. The 3.13 journal "
-    "answered that: 4096x3072 and 4096x2304 are sizes only the periscope can serve, and the logical "
-    "camera does list them - so the stream size is a real lever. Since 3.14 the plugin uses it: while "
-    "the zoom is already in the telephoto corridor it moves that size to the front of the preview "
-    "size list the app itself builds (never at 1x, never on the front camera), and closes the lever "
-    "by itself if three such sessions still answer with module 2. The journal also lists the HAL's "
-    "private keys - everything outside the android namespace, where an OEM hides its own lens "
-    "switches - and if there are none, that branch is closed without trying it either. "
-    "A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram "
-    "or AyuGram Preferences → Chats → Camera → Camera Type: Camera X; everything in the plugin is "
-    "already on. If the settings screen does not open, the log and the camera report can be copied "
-    "from the app menu: “Round Cam Fix: log and cameras”."
+    "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X. Стабилизация: плагин пишет "
+    "в запрос камеры те же ключи, что Camera2-путь приложения (оптика включена, электронная выключена), "
+    "и дрожание кадра пропадает. Кнопки зума остаются родными, фронталка и бесшовное переключение не "
+    "ломаются, не открывшаяся камера перезапускается сама. Телевик: по журналам кнопка 3× на Vivo X300 "
+    "берёт основной модуль с кропом, а не перископ 3× (70 мм). Плагин пишет в журнал, каким модулем "
+    "отвечает камера, и после записи на 3× показывает, снят ли кружок перископом или кропом. "
+    "Меню приложения: «журнал» и «чтение модулей (вкл/выкл)».\n\n"
+    "EN: Video message camera fix for Vivo X300 and other Camera X phones. Stabilization: the plugin "
+    "writes the same keys into the camera request as the app's Camera2 path (optics on, electronic off), "
+    "which stops the frame from shaking. The zoom buttons stay native, the front camera and seamless "
+    "switching keep working, and a camera that fails to open restarts itself. Telephoto: according to "
+    "the logs, the 3x button on Vivo X300 uses the main module with a crop, not the 3x periscope (70 mm). "
+    "The plugin logs which module streams and, after a 3x recording, shows whether the round video came "
+    "from the periscope or a crop. App menu: \"log\" and \"lens readout (on/off)\"."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.15"
+__version__ = "3.16"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -1170,7 +1096,7 @@ class RoundCamVivoPlugin(BasePlugin):
         try:
             self.menu_id = self.add_menu_item(MenuItemData(
                 menu_type=MenuItemType.DRAWER_MENU,
-                text=tr("Round Cam Fix: журнал и камеры", "Round Cam Fix: log and cameras"),
+                text=tr("Round Cam Fix: журнал", "Round Cam Fix: log"),
                 on_click=lambda *_: self.copy_camera_report(),
                 item_id="round_cam_vivo_log",
             ))
@@ -1184,8 +1110,8 @@ class RoundCamVivoPlugin(BasePlugin):
         try:
             self.probe_menu_id = self.add_menu_item(MenuItemData(
                 menu_type=MenuItemType.DRAWER_MENU,
-                text=tr("Round Cam Fix: чтение модулей (вкл / выкл)",
-                        "Round Cam Fix: lens readout on / off"),
+                text=tr("Round Cam Fix: чтение модулей (вкл/выкл)",
+                        "Round Cam Fix: lens readout (on/off)"),
                 on_click=lambda *_: self.toggle_lens_probe(),
                 item_id="round_cam_vivo_probe",
             ))
@@ -1333,182 +1259,77 @@ class RoundCamVivoPlugin(BasePlugin):
                 lambda: Header(text=tr("Фронтальная камера", "Front camera")),
                 lambda: Switch(key="front_no_60", default=True,
                                text=tr("Без 60 FPS", "No 60 FPS"),
-                               subtext=tr("В 60 FPS кадр обрезан и лицо ближе. На основной камере 60 FPS останутся",
-                                          "60 FPS crops the frame, so your face looks closer. "
-                                          "The rear camera keeps 60 FPS")),
+                               subtext=tr("На фронталке 60 FPS обрезает кадр, лицо выглядит ближе. На основной камере 60 FPS остаются.",
+                                          "On the front camera 60 FPS crops the frame, so the face looks closer. The rear camera keeps 60 FPS.")),
                 lambda: Switch(key="front_no_stab", default=False,
                                text=tr("Без стабилизации", "No stabilization"),
-                               subtext=tr("Только для фронталки: если стабилизация на ней обрезает края кадра",
-                                          "Front camera only: in case stabilization crops the edges of its frame")),
+                               subtext=tr("Только фронталка: если стабилизация обрезает края кадра.",
+                                          "Front camera only: if stabilization crops the frame edges.")),
                 lambda: Header(text=tr("Стабилизация", "Stabilization")),
                 lambda: Switch(key="force_stab", default=True,
                                text=tr("Принудительная стабилизация", "Force stabilization"),
-                               subtext=tr("Плагин ставит стабилизацию в запрос камеры так же, как Camera2-путь "
-                                          "самого приложения: оптика включена, электронная выключена. На Vivo X300 "
-                                          "это единственная комбинация, которая реально работает",
-                                          "The plugin puts stabilization into the camera request the same way the "
-                                          "app's own Camera2 path does: optics on, electronic off. On the Vivo X300 "
-                                          "this is the only combination that actually works")),
+                               subtext=tr("Оптика включена, электронная выключена, как в Camera2-пути приложения. На Vivo X300 это рабочая комбинация.",
+                                          "Optics on, electronic off, as in the app's Camera2 path. The working combination on Vivo X300.")),
                 lambda: Switch(key="ois", default=True,
                                text=tr("Оптическая стабилизация (OIS)", "Optical stabilization (OIS)"),
-                               subtext=tr("Как в Camera2-пути приложения: оптика включена, электронная выключена. "
-                                          "Выключите, чтобы сравнить с чисто электронной стабилизацией",
-                                          "Same as the app's Camera2 path: optics on, electronic off. Turn it off "
-                                          "to compare with electronic stabilization alone")),
+                               subtext=tr("Выключите, чтобы сравнить с одной электронной стабилизацией.",
+                                          "Turn off to compare with electronic stabilization alone.")),
                 lambda: Switch(key="front_stab_keys", default=False,
-                               text=tr("Стабилизация фронталки через запрос камеры",
-                                       "Front camera stabilization via the request"),
-                               subtext=tr("На фронталке нет оптики, поэтому туда пишется электронная "
-                                          "стабилизация. По умолчанию фронтальную камеру ведёт CameraX — "
-                                          "включите, чтобы сравнить, если на ней кадр всё ещё дрожит",
-                                          "The front camera has no optics, so electronic stabilization is "
-                                          "written into its request. CameraX handles the front camera by "
-                                          "default; turn this on to compare if its frame still shakes")),
+                               text=tr("Стабилизация фронталки через запрос", "Front camera stabilization via request"),
+                               subtext=tr("По умолчанию фронталку ведёт CameraX. Включите, если кадр на фронталке дрожит.",
+                                          "By default CameraX handles the front camera. Turn on if its frame shakes.")),
                 lambda: Header(text=tr("Основная камера", "Rear camera")),
                 lambda: Switch(key="tele_stop", default=False,
                                text=tr("Кнопка телевика на 5× (Pixel)", "Telephoto button at 5× (Pixel)"),
-                               subtext=tr("Переписывает родные зум-стопы под Pixel 11 Pro. На Vivo X300 "
-                                          "пока менять нечего: есть ли у приложения перископ, скажет журнал "
-                                          "3.4 — строки physical=… и zoom verdict:",
-                                          "Rewrites the native zoom stops for a Pixel 11 Pro. On the Vivo X300 "
-                                          "there is nothing to rewrite yet: the 3.4 journal says whether the "
-                                          "app can reach the periscope (physical=… and zoom verdict:)")),
+                               subtext=tr("Переписывает зум-стопы под Pixel 11 Pro. На Vivo X300 не нужна.",
+                                          "Rewrites the zoom stops for Pixel 11 Pro. Not needed on Vivo X300.")),
                 lambda: Switch(key="tele_lift", default=False,
                                text=tr("Телевик в упор", "Telephoto at full reach"),
-                               subtext=tr("С 3.13 выключено по умолчанию. Журнал 3.12 наконец "
-                                          "показал, каким модулем отвечает телефон: модуль 2 "
-                                          "(основной) держит весь диапазон от 0,76× до 10,00×, "
-                                          "модуль 4 (ширик) — до 1,68×, а перископ (модуль 3) не "
-                                          "появился ни разу. Значит крат здесь не выбирает линзу, "
-                                          "и подъём до 3,33× только режет тот же сенсор сильнее, "
-                                          "меняя кадр по кнопке 3×. Включите, если хотите проверить "
-                                          "другую сборку Vivo или другой телефон. Исторически "
-                                          "(журнал 3.6): по кнопке 3× "
-                                          "приложение просит у камеры 2,96×, "
-                                          "а перископ совпадает с основным модулем по углу обзора на "
-                                          "2,97×. Запрос на сотые доли не дотягивает до точки "
-                                          "переключения, поэтому телефон остаётся на основном "
-                                          "сенсоре и просто кропает его — отсюда мыло. "
-                                          "Тумблер поднимает запрос до 3,33× (и выше, лесенкой). "
-                                          "Кнопки 0,7 / 1 / 3 он не меняет и фронталку не трогает.",
-                                          "The 3.6 journal: at the 3x button the app asks the camera "
-                                          "for 2.96x, while the periscope matches the main module at "
-                                          "2.97x. The request falls a hundredth short of the switch "
-                                          "point, so the phone stays on the main sensor and crops it "
-                                          "- that is the softness. This switch lifts the request to "
-                                          "3.33x so the HAL moves to module 3. It does not change the "
-                                          "0.7 / 1 / 3 buttons and never touches the front camera. "
-                                          "Off by default since 3.13: the 3.12 journal finally "
-                                          "shows which module streams — module 2 (main) holds the "
-                                          "whole range from 0.76x to 10.00x, module 4 (ultrawide) "
-                                          "up to 1.68x, and the periscope (module 3) never appeared, "
-                                          "so the ratio is not what picks this lens here, and "
-                                          "lifting it only crops the same sensor harder while "
-                                          "changing the 3x framing. Turn it on to test another Vivo "
-                                          "build or another phone. Historically (3.6 journal): at "
-                                          "the 3x button the app asks for 2.96x while the periscope "
-                                          "matches the main module at 2.97x; the switch sends 3.33x "
-                                          "and higher, up the ladder, and never touches the front "
-                                          "camera")),
+                               subtext=tr("Поднимает запрос зума выше 3×. Выключено: по журналам телефон при этом не переходит на перископ, а только режет основной сенсор. Включите для проверки на другой сборке.",
+                                          "Raises the zoom request above 3x. Off: the logs show the phone does not switch to the periscope this way, it only crops the main sensor. Turn on to test another build.")),
                 lambda: Switch(key="tele_stream", default=True,
                                text=tr("Перископ размером кадра", "Ask for the periscope by size"),
-                               subtext=tr("Включено по умолчанию с 3.14. Журнал 3.13 показал: крат "
-                                          "линзу не выбирает, но размеры 4096×3072 и 4096×2304 из всех "
-                                          "модулей умеет только перископ — и логическая камера их "
-                                          "списокит. Тумблер ставит такой размер первым в списке "
-                                          "размеров превью, и только когда приложение уже в коридоре "
-                                          "телевика (потянули на 3× и выше). На 1× и на фронталке "
-                                          "список не трогается. Если после трёх таких записей телефон "
-                                          "так и не ответит модулем 3, рычаг закрывается сам",
-                                          "On by default since 3.14. The 3.13 journal showed the zoom "
-                                          "ratio does not pick the lens, but 4096x3072 and 4096x2304 "
-                                          "are sizes only the periscope can serve, and the logical "
-                                          "camera lists both. This switch puts one of them first in "
-                                          "the app's preview size list, and only while the zoom is "
-                                          "already in the telephoto corridor. At 1x and on the front "
-                                          "camera the list is left alone. After three sessions that "
-                                          "still answer with module 2 the lever closes itself")),
+                               subtext=tr("Только при зуме от 3×: ставит размер 4096×3072 (его умеет только перископ) первым в списке превью. На 1× и на фронталке не трогает. Закрывается сам после трёх неудач.",
+                                          "Only at 3x and above: puts 4096x3072 (only the periscope offers it) first in the preview list. Left alone at 1x and on the front camera. Closes itself after three misses.")),
                 lambda: Switch(key="round_verdict", default=True,
-                               text=tr("Итог по кружку на 3× плашкой", "Verdict for the 3x round video"),
-                               subtext=tr("С 3.15. Нужно включённое чтение модулей. В конце записи на 3× "
-                                          "всплывает плашка: снят ли кружок перископом (модуль 3) или это "
-                                          "цифровой кроп основного модуля. Решается по кадрам, которые "
-                                          "ушли в запись на телевике, а не по карте за всё открытие. "
-                                          "Журнал пишет то же самое строкой round video: telephoto 3x = ...",
-                                          "Since 3.15. Needs the lens readout on. When a 3x round video "
-                                          "ends, a banner says whether it came from the periscope (module 3) "
-                                          "or is a digital crop of the main module. It is decided by the "
-                                          "frames that went into the recording at telephoto, not by the map "
-                                          "for the whole camera session. The journal logs the same as "
-                                          "round video: telephoto 3x = ...")),
+                               text=tr("Итог по кружку на 3× плашкой", "Verdict banner for 3x round video"),
+                               subtext=tr("В конце записи на 3× показывает, снят ли кружок перископом или кропом основного модуля. Нужно чтение модулей.",
+                                          "At the end of a 3x recording shows whether it came from the periscope or a crop of the main module. Needs the lens readout.")),
                 lambda: Switch(key="result_probe", default=True,
-                               text=tr("Смотреть, каким модулем отвечает камера",
-                                       "Watch which sub-camera streams"),
-                               subtext=tr("С 3.11 включено по умолчанию: без этой подписки плагин "
-                                          "не видит, перешёл ли телефон на перископ, и подбирать "
-                                          "порог приходится вслепую. Спросить приложение, какой модуль "
-                                          "сейчас стримит (2 - основной, 3 - перископ, 4 - ширик), "
-                                          "нельзя: журнал 3.8 показал, что CameraActiveLens в этой "
-                                          "сборке отсутствует, а getActivePhysicalId не публичный. "
-                                          "Но id модуля приходит в результатах съёмки, и за ними можно "
-                                          "последить. В журнале появится карта вида «lens map: "
-                                          "module 2: 0,88-3,02x, module 3: 3,04-10,00x» - по ней видно, "
-                                          "переключается ли телефон сам и на каком крате. Нужна для "
-                                          "одного диагностического ролика: лишние подписки на чужие "
-                                          "классы - та причина, по которой 3.7 уехала в безопасный "
-                                          "режим — выключите, если после включения кадр станет "
-                                          "дергаться или приложение уйдёт в безопасный режим",
-                                          "On since 3.11. An app cannot be asked which module is "
-                                          "streaming (2 - main, 3 - periscope, 4 - ultrawide): the 3.8 "
-                                          "journal showed that CameraActiveLens is missing from this "
-                                          "build and getActivePhysicalId is not public. The id does "
-                                          "arrive in the capture results, and those can be watched. "
-                                          "The journal then carries a map like lens map: "
-                                          "module 2: 0.88-3,02x, module 3: 3.04-10.00x, which shows "
-                                          "whether the phone switches by itself and at which ratio. "
-                                          "Meant for one diagnostic clip: extra hooks on foreign "
-                                          "classes are what crashed 3.7, so this stays off")),
+                               text=tr("Смотреть, каким модулем отвечает камера", "Watch which module streams"),
+                               subtext=tr("Читает id модуля из результатов съёмки и пишет в журнал карту модулей. Выключите, если кадр начнёт дёргаться.",
+                                          "Reads the module id from capture results and logs a module map. Turn off if the frame starts to shake.")),
                 lambda: Switch(key="rear_no_60", default=False,
                                text=tr("30 FPS на тылу ради стабилизации", "30 fps on the rear for stabilization"),
-                               subtext=tr("Электронная стабилизация на многих телефонах работает только до 30 кадров. "
-                                          "Включите, если дрожь осталась, и сравните",
-                                          "Electronic stabilization works only up to 30 fps on many phones. "
-                                          "Turn it on if the shake is still there and compare")),
+                               subtext=tr("Электронная стабилизация многих телефонов работает только до 30 кадров. Включите, если дрожь осталась.",
+                                          "Electronic stabilization on many phones works only up to 30 fps. Turn on if shake remains.")),
                 lambda: Switch(key="stab_over_dual", default=True,
                                text=tr("Стабилизация важнее бесшовности", "Stabilization over seamless"),
-                               subtext=tr("С двумя открытыми камерами приложение само выключает стабилизацию, "
-                                          "поэтому плагин оставляет кружку одну камеру. Выключите, если важнее "
-                                          "мгновенное переключение фронт ↔ тыл",
-                                          "With both cameras open the app disables stabilization itself, so the "
-                                          "plugin leaves the round camera a single one. Turn it off if instant "
-                                          "front ↔ rear switching matters more")),
+                               subtext=tr("При двух открытых камерах приложение выключает стабилизацию. Выключите, если важнее мгновенное переключение фронт ↔ тыл.",
+                                          "With both cameras open the app turns stabilization off. Turn off if instant front ↔ rear switching matters more.")),
                 lambda: Switch(key="uw_720p", default=False,
-                               text=tr("Плавный широкий угол в 60 FPS (Pixel)", "Smooth wide angle at 60 FPS (Pixel)"),
-                               subtext=tr("Кадр 1280×720 вместо 1792×1008. Это хак для Pixel 11 Pro",
-                                          "1280×720 instead of 1792×1008. A workaround for the Pixel 11 Pro")),
+                               text=tr("Широкий угол 1280×720 в 60 FPS (Pixel)", "Wide angle 1280×720 at 60 FPS (Pixel)"),
+                               subtext=tr("Вместо 1792×1008. Обход для Pixel 11 Pro.",
+                                          "Instead of 1792×1008. A workaround for Pixel 11 Pro.")),
                 lambda: Header(text=tr("Бесшовное переключение", "Seamless switching")),
                 lambda: Switch(key="dual_force", default=False,
-                               text=tr("Всегда включать две камеры", "Always keep both cameras open"),
-                               subtext=tr("Переключение фронт ↔ тыл без паузы. Если телефон этого не умеет, "
-                                          "приложение само останется на одной камере",
-                                          "Front ↔ rear switching without a pause. If the phone cannot do it, "
-                                          "the app falls back to a single camera by itself")),
+                               text=tr("Всегда держать две камеры", "Always keep both cameras open"),
+                               subtext=tr("Переключение фронт ↔ тыл без паузы. Если телефон не умеет, приложение останется на одной камере.",
+                                          "Front ↔ rear switch without a pause. If the phone can't, the app stays on one camera.")),
                 lambda: Header(text=tr("Запуск и запись", "Launch and recording")),
                 lambda: Switch(key="watchdog", default=True,
                                text=tr("Перезапуск камеры", "Camera restart"),
-                               subtext=tr("Если она не открылась за 2 секунды или сломалась во время записи",
-                                          "If it has not opened within 2 seconds or fails while recording")),
+                               subtext=tr("Если не открылась за 2 секунды или сломалась во время записи.",
+                                          "If it doesn't open within 2 seconds or fails during recording.")),
                 lambda: Switch(key="defer_sweep", default=True,
                                text=tr("Без замираний раз в 10 секунд", "No freezes every 10 seconds"),
-                               subtext=tr("Пока камера открыта, уборка памяти плагинов ждёт, но не дольше 5 минут",
-                                          "While the camera is open, plugin memory cleanup waits, "
-                                          "but no longer than 5 minutes")),
+                               subtext=tr("Пока камера открыта, уборка памяти плагинов ждёт не дольше 5 минут.",
+                                          "While the camera is open, plugin memory cleanup waits no longer than 5 minutes.")),
                 lambda: Divider(text=tr("Работает только с Camera X: Настройки → Чаты → Камера → Тип камеры",
                                         "Works only with Camera X: Preferences → Chats → Camera → Camera Type")),
-                lambda: Text(text=tr("Скопировать журнал камеры", "Copy camera log"), icon="msg_copy",
+                lambda: Text(text=tr("Скопировать журнал", "Copy log"), icon="msg_copy",
                              on_click=lambda *_: self.copy_journal()),
-                lambda: Text(text=tr("Скопировать сведения о камерах (зум, объективы)",
-                                     "Copy camera report (zoom, lenses)"), icon="msg_info",
+                lambda: Text(text=tr("Скопировать сведения о камерах", "Copy camera report"), icon="msg_info",
                              on_click=lambda *_: self.copy_camera_report()),
             ))
             hidden = {key for name, key in OPTIONAL.items() if key and name in self.absent}
