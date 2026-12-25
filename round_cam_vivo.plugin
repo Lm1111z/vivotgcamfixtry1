@@ -31,7 +31,7 @@ __description__ = (
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.5"
+__version__ = "3.6"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -72,6 +72,7 @@ CAMERA_CHARS = "android.hardware.camera2.CameraCharacteristics"
 CAPTURE_REQUEST = "android.hardware.camera2.CaptureRequest"
 CAMERA_METADATA = "android.hardware.camera2.CameraMetadata"
 CAMERA_DEVICE = "android.hardware.camera2.CameraDevice"
+CAPTURE_SESSION = "android.hardware.camera2.CameraCaptureSession"
 
 # CameraMetadata: LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1 (в 1.5 было наоборот)
 LENS_FACING_FRONT = 0
@@ -158,6 +159,8 @@ def java_class(name):
 # Хук на абстрактное объявление вызовы не перехватывает, поэтому сначала ищем в реализации.
 IMPL_CLASSES = {
     CAMERA_DEVICE: ("android.hardware.camera2.impl.CameraDeviceImpl",),
+    # CameraCaptureSession тоже абстрактный: setRepeatingRequest выполняется в его реализации
+    CAPTURE_SESSION: ("android.hardware.camera2.impl.CameraCaptureSessionImpl",),
 }
 
 
@@ -738,6 +741,24 @@ class CameraDeviceHook(MethodHook):
             self.plugin.log_once("device-hook", f"capture request: {e}")
 
 
+class RepeatingRequestHook(MethodHook):
+    """CameraCaptureSession.setRepeatingRequest(CaptureRequest, …): запрос, который уходит в камеру.
+
+    createCaptureRequest отдаёт только пустой шаблон, поэтому «zoom: the request asks for 1.00x»
+    из того хука про зум ничего не говорит — CameraX дописывает CONTROL_ZOOM_RATIO уже в собранный
+    запрос. Здесь видно настоящее: какой крат просит приложение и каким физическим модулем
+    отвечает HAL (getActivePhysicalId)."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.plugin.observe_repeating(param.args[0])
+        except Exception as e:
+            self.plugin.log_once("repeat-hook", f"repeating request: {e}")
+
+
 class SweepHook(MethodHook):
     """PyObject.sweepNative(): раз в 10 с приложение убирает память плагинов и на 0,1–0,2 с
     останавливает Python. Потоки записи кружка в это время ждут, и кружок теряет кадры."""
@@ -804,7 +825,8 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_check_at = 0.0  # когда в горячем пути последний раз спрашивали Java
 
         self.zoom_last = None     # последний показанный в журнале запрос зума
-        self.zoom_logged = 0      # сколько строк про зум уже было
+
+        self.zoom_key = None      # последний показанный запрос зума + модуль HAL
         self.selector = None      # камера, для которой собирается превью
         self.selector_at = 0.0
         self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
@@ -825,6 +847,7 @@ class RoundCamVivoPlugin(BasePlugin):
             (SESSION, "sortRoundPreviewSizes", 3, PreviewSizesHook(self)),
             (LENS_STOPS, "opticalZoomRatios", 3, LensStopsHook(self)),
             (CAMERA_DEVICE, "createCaptureRequest", 1, CameraDeviceHook(self)),
+            (CAPTURE_SESSION, "setRepeatingRequest", 3, RepeatingRequestHook(self)),
             (PYOBJECT, "sweepNative", 0, SweepHook(self)),
         )
         refs, absent = [], []
@@ -865,7 +888,7 @@ class RoundCamVivoPlugin(BasePlugin):
             self.log_msg("stabilization path: the plugin writes the request keys itself "
                          "(optical on, electronic off), CameraX kept out of the way")
         for line in self.camera_report().split(" | "):
-            self.log_msg(line)
+            self.log_msg(line, 480)
         self.add_log_menu_item()
         self.warn_about_problems(absent)
 
@@ -1098,7 +1121,9 @@ class RoundCamVivoPlugin(BasePlugin):
             with_phys, tele = [], []
             for cam_id in ids:
                 try:
-                    lines.append(self.camera_line(manager, cam_id, tele))
+                    main_line, sub_lines = self.camera_line(manager, cam_id, tele)
+                    lines.append(main_line)
+                    lines.extend(sub_lines)
                     pids, _note = self.camera_shape(manager.getCameraCharacteristics(cam_id))
                     if pids:
                         with_phys.append(f"{cam_id}→{'/'.join(pids)}")
@@ -1256,7 +1281,7 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception as e:
             return f"streams=? ({one_line(e, 50)})"
 
-    def camera_line(self, manager, cam_id, sink=None) -> str:
+    def camera_line(self, manager, cam_id, sink=None):
         chars = manager.getCameraCharacteristics(cam_id)
         pids, phys_err = self.camera_shape(chars)
         physical = list(pids)
@@ -1289,9 +1314,6 @@ class RoundCamVivoPlugin(BasePlugin):
         parts.append("physical=" + (",".join(physical) if physical else
                                      ("none (" + phys_err + ")" if phys_err else "none")))
         if pids:
-            details = self.physical_details(manager, chars, pids, sink)
-            if details:
-                parts.append(details)
             try:  # можно ли вообще слать запросы конкретному суб-модулю
                 keys = java_items(chars.getAvailablePhysicalCameraRequestKeys())
                 parts.append(f"phys_keys={len(keys)}")
@@ -1308,7 +1330,17 @@ class RoundCamVivoPlugin(BasePlugin):
                                       ("?" if concurrent is None else "-")))
         parts.append(self.stream_note(chars))
         parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
-        return f"camera {cam_id}: " + ", ".join(parts)
+        return f"camera {cam_id}: " + ", ".join(parts), self.physical_lines(manager, chars, pids, sink)
+
+    def physical_lines(self, manager, chars, pids, sink=None):
+        """По строке на суб-модуль: вместе они не влезают в лимит журнала (cam 3 и cam 4 в 3.5
+        просто обрезались многоточием)."""
+        out = []
+        for pid in list(pids)[:4]:
+            text = self.physical_details(manager, chars, [pid], sink)
+            if text:
+                out.append(text)
+        return out
 
     def stab_key_available(self, chars) -> bool:
         try:
@@ -1332,8 +1364,8 @@ class RoundCamVivoPlugin(BasePlugin):
         BulletinHelper.show_success(tr("Сведения о камерах скопированы", "Camera report copied"))
 
     # ---------- журнал ----------
-    def log_msg(self, msg):
-        msg = one_line(msg)
+    def log_msg(self, msg, limit=280):
+        msg = one_line(msg, limit)
         self.journal.append(datetime.now().strftime("%H:%M:%S.%f")[:-3] + " " + msg)
         if len(self.journal) > JOURNAL_LINES:
             del self.journal[:len(self.journal) - JOURNAL_LINES]
@@ -1517,6 +1549,44 @@ class RoundCamVivoPlugin(BasePlugin):
             return ([(stab_key, STAB_ON, "EIS on")], "electronic stabilization on")
         return None, None
 
+    def round_camera_open(self) -> bool:
+        """Открыт ли кружок прямо сейчас: по нему решаем, следить ли за чужими сессиями."""
+        if self.ctx:
+            return True
+        s = self.active
+        return s is not None and not is_closed(s)
+
+    def observe_repeating(self, request):
+        """Что запрос камеры просит по зуму и каким модулем HAL на это отвечает.
+
+        Это данные для 4.0: если на кнопке 3× здесь ratio ≈3.0, а модуль остаётся основным,
+        HAL не переключается сам — значит зум надо доводить до его порога. Если модуль меняется
+        на телевик, а кадр всё равно мыльный, причина в размере потока, а не в выборе линзы."""
+        if request is None or not self.round_camera_open():
+            return
+        ratio = None
+        try:
+            raw = request.get(static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO"))
+            ratio = float(raw) if raw is not None else None
+        except Exception as e:
+            self.log_once("zoom-ratio", f"zoom: CONTROL_ZOOM_RATIO is not readable ({one_line(e, 60)})")
+        cam = "?"
+        try:
+            chars = self.camera_characteristics()
+            if chars is not None:
+                cam = str(chars.getActivePhysicalId(request))
+        except Exception as e:
+            cam = f"? ({one_line(e, 40)})"
+        key = (None if ratio is None else round(ratio, 2), cam)
+        if key == self.zoom_key:
+            return
+        self.zoom_key = key
+        self.zoom_logged += 1
+        if self.zoom_logged <= ZOOM_LOG_MAX:
+            self.log_msg("zoom: the session asks for "
+                         + (f"{ratio:.2f}x" if ratio is not None else "no ratio (the app crops itself)")
+                         + f" → the HAL answers with module {cam}")
+
     def observe_zoom(self, builder):
         """Какой зум приложение просит у камеры в этом запросе.
 
@@ -1687,6 +1757,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_check_at = 0.0
         self.zoom_last = None
         self.zoom_logged = 0
+        self.zoom_key = None
         self.ctx.append({"s": session, "t0": now(), "applied": set()})
 
     def bind_end(self, session):
