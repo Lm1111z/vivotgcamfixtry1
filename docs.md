@@ -44,6 +44,22 @@
 всегда, все откаты провалятся и камера не откроется. Поэтому хук только пишет, что попросило
 приложение.
 
+## Стабилизация №4: ключи запроса камеры (1.8, основной рабочий путь)
+
+`Camera2Interop` в сборке exteraGram 13.1.1 **вырезан R8** (класс никем не используется, поэтому
+`ClassNotFoundException`), а `PREVIEW_STABILIZATION`, который просит CameraX, Vivo игнорирует.
+Остаётся единственный универсальный способ — писать ключи в сам `CaptureRequest.Builder`:
+
+- хук на `android.hardware.camera2.CaptureRequest$Builder.set(Key, value)` (2 параметра);
+- если ключ — `CONTROL_VIDEO_STABILIZATION_MODE`, подменяем **значение** (CameraX мог поставить
+  `PREVIEW_STABILIZATION`, ставим `ON`: его понимают все камеры);
+- на любом другом `set` добавляем в билдер `CONTROL_VIDEO_STABILIZATION_MODE` и
+  `LENS_OPTICAL_STABILIZATION_MODE = ON`;
+- рекурсию от собственных `set` глушим флагом `_INJECTING`;
+- `getAvailableCaptureRequestKeys()` проверяем обязательно: ключа нет — `set` бросит
+  `IllegalArgumentException` и камера не откроется;
+- вмешиваемся только пока кружок открывается или открыт (`ctx` / `active`), чужие камеры не трогаем.
+
 ## Как это устроено было задумано (Camera2Interop)
 
 В `CameraXSession` стабилизация включается так:
