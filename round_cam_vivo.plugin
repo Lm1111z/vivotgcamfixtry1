@@ -19,7 +19,8 @@ __description__ = (
     "ни CameraActiveLens, ни CameraLensSwitcher (исходники 13.1.1 не выкладывались, а в 13.2.2 эти "
     "классы есть), поэтому спросить у приложения, каким модулем оно стримит, негде. За этим id плагин теперь "
     "следит сам, в результатах съёмки (тумблер «Смотреть, каким модулем отвечает камера», по "
-    "умолчанию выключен). Если обновить exteraGram до 13.2.2, там своя защита линз сама подталкивает "
+    "умолчанию выключен; его также можно включить одним тапом — пункт меню «Round Cam Fix: включить "
+    "чтение модулей»). Если обновить exteraGram до 13.2.2, там своя защита линз сама подталкивает "
     "зум, и это стоит проверить отдельно. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
     "Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и "
     "сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и "
@@ -43,7 +44,8 @@ __description__ = (
     "published, while 13.2.2 has both classes), so the app cannot be asked which module it streams "
     "with. The plugin now reads that "
     "id from the capture results instead (the switch “Watch which sub-camera streams”, off by "
-    "default). Updating exteraGram to 13.2.2 is worth testing on its own: that version has its own "
+    "default; one tap on the menu item “Round Cam Fix: turn on the lens readout” switches it on "
+    "without the settings screen). Updating exteraGram to 13.2.2 is worth testing on its own: that version has its own "
     "lens guard that nudges the zoom the same way. "
     "A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram "
     "or AyuGram Preferences → Chats → Camera → Camera Type: Camera X; everything in the plugin is "
@@ -51,7 +53,7 @@ __description__ = (
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.9"
+__version__ = "3.10"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -113,7 +115,11 @@ OPTICAL_ON = 1                  # CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE
 STAB_RECHECK = 0.5              # с, как часто в горячем пути проверяем, не закрылась ли камера
 ZOOM_LOG_MAX = 26               # сколько раз за открытие камеры показать запрос зума в журнале
 TELE_LIFT = 0.12                # на сколько выше оптического отношения модуля поднять запрос зума
-TELE_BAND = 0.80                # с какого запроса считаем, что пользователь целился в телевик
+# С какого запроса считаем, что человек целился в телевик. Полоса 0,80 (то есть 2,38×) из журнала
+# 3.9 затягивала в 3,33× весь щипок вокруг 2,4×: 401 поднятый запрос за запись там, где в телевик
+# не целились. 0,92 = 2,73x: кнопка 3x (на ней приложение просит 2,96x) остаётся внутри,
+# промежуточные значения жеста — нет.
+TELE_BAND = 0.92
 NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
 SDK_TIRAMISU = 33
 
@@ -937,6 +943,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.key_ratio = None
         self.probe_logged = 0
         self.lens_last = None
+        self.lens_probe_forced = False   # пункт меню, без настроек
         self.lens_range = {}        # id модуля -> (мин, макс) крата, на котором он стримил
         self.phys_keys = None     # ключи запроса, доступные для физических камер
         self.reach_on = None      # тумблер tele_lift, перечитывается раз в STAB_RECHECK
@@ -1028,6 +1035,52 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception as e:
             self.menu_id = None
             self.log_msg(f"menu item: {e}")
+        # второй пункт: включить чтение модулей одним тапом. Экран настроек плагина человек с
+        # телефона найти не смог (три журнала подряд шли с выключенным readout), а без этой строки
+        # 4.0 не доказать: другой возможности узнать, перешёл ли HAL на cam 3, на этой сборке нет.
+        try:
+            self.probe_menu_id = self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.DRAWER_MENU,
+                text=tr("Round Cam Fix: включить чтение модулей",
+                        "Round Cam Fix: turn on the lens readout"),
+                on_click=lambda *_: self.toggle_lens_probe(),
+                item_id="round_cam_vivo_probe",
+            ))
+            self.log_msg("menu item added: the lens readout can be turned on from the app menu")
+        except Exception as e:
+            self.probe_menu_id = None
+            self.log_msg(f"probe menu item: {e}")
+
+    def toggle_lens_probe(self):
+        """Один тап по меню: включить (или выключить) чтение суб-модулей на следующую запись."""
+        self.lens_probe_forced = not self.lens_probe_forced
+        try:
+            self.set_setting("result_probe", self.lens_probe_forced)
+        except Exception:
+            pass        # не страшно: переопределение в памяти работает и без сохранения
+        if self.lens_probe_forced:
+            self.probe_ref = None      # подписка поставится на следующем setRepeatingRequest
+            self.log_msg("lens: the readout is turned on from the menu; the next recording will "
+                         "show which sub-camera streams")
+            try:
+                BulletinHelper.show_success(tr("Чтение модулей включено: снимите кружок на 3× "
+                                               "и скопируйте журнал",
+                                               "Lens readout is on: record a round video at 3x "
+                                               "and copy the log"))
+            except Exception:
+                pass
+        else:
+            if self.probe_ref not in (None, False):
+                try:
+                    self.unhook_method(self.probe_ref)
+                except Exception:
+                    pass
+            self.probe_ref = False
+            self.log_msg("lens: the readout is turned off from the menu")
+            try:
+                BulletinHelper.show_success(tr("Чтение модулей выключено", "Lens readout is off"))
+            except Exception:
+                pass
 
     def warn_about_problems(self, absent):
         """Сообщение на экране, если что-то явно не так: не тот тип камеры, не встали хуки."""
@@ -1051,6 +1104,12 @@ class RoundCamVivoPlugin(BasePlugin):
             pass
 
     def on_plugin_unload(self):
+        try:
+            if getattr(self, "probe_menu_id", None):
+                self.remove_menu_item(self.probe_menu_id)
+                self.probe_menu_id = None
+        except Exception:
+            pass
         if self.probe_ref not in (None, False):
             try:
                 self.unhook_method(self.probe_ref)
@@ -1771,9 +1830,12 @@ class RoundCamVivoPlugin(BasePlugin):
         if not on:
             return
         if self.tele_ratio:
-            self.log_msg(f"telephoto: the plugin lifts the zoom request to "
+            self.log_msg("telephoto: the lift switch is on — on the rear camera any request from "
+                         f"{self.tele_ratio * TELE_BAND:.2f}x to "
+                         f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x goes out as "
                          f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x (module {self.tele_pid} "
-                         f"matches at {self.tele_ratio:.2f}x)")
+                         "matches at " + f"{self.tele_ratio:.2f}x); the 0.7 / 1 / 3 buttons and "
+                         "the front camera are untouched")
         else:
             self.log_msg("telephoto: the switch is on, but the camera report found no "
                          "telephoto module — there is nothing to lift the zoom to")
@@ -1813,12 +1875,26 @@ class RoundCamVivoPlugin(BasePlugin):
         if self.zoom_session_logged >= ZOOM_LOG_MAX:
             return
         asked = self.zoom_last_ask
+        target = self.tele_ratio * (1.0 + TELE_LIFT) if self.tele_ratio else 0.0
         if asked is not None and abs(ratio - asked) <= 0.02:
             return          # ушло ровно то, что просило приложение: вторая строка была бы повтором
         self.zoom_session_logged += 1
-        tail = (" (the app reported no zoom of its own for it)" if asked is None else
-                f", although the app asked {asked:.2f}x: the plugin lifted it")
-        self.log_msg(f"zoom: the camera is told {ratio:.2f}x{tail}")
+        if abs(ratio - target) <= 0.02 and target > 0:
+            # единственной причиной расхождения может быть наш подъём: значение равно нашей цели
+            self.log_msg(f"zoom: the camera is told {ratio:.2f}x"
+                         + (f", although the app asked {asked:.2f}x: the plugin lifted it"
+                            if asked is not None else " (lifted by the plugin)"))
+            return
+        if asked is None:
+            self.log_once("zoom-noask", f"zoom: the camera is told {ratio:.2f}x, and this build "
+                                        "never reported a zoom request of its own")
+            return
+        # 3.9 приписывала плагину любое расхождение и потому врала: «told 2.36x, although the app
+        # asked 2.45x» — такого значения подъём не выдавал. Это задержка анимации зума.
+        if abs(ratio - asked) < 0.35:
+            return
+        self.log_msg(f"zoom: the camera is told {ratio:.2f}x, the app last asked {asked:.2f}x "
+                     "(the request follows the zoom animation, this is not the plugin)")
 
     def zoom_gate(self, param, where):
         """Измерить зум и, если нужно, поднять его. args[0] — primitive float.
@@ -1886,7 +1962,7 @@ class RoundCamVivoPlugin(BasePlugin):
         плагина; при любой неудаче probe_ref становится False и попытка не повторяется."""
         if callback is None or self.probe_ref is not None:
             return
-        if not self.get_setting("result_probe", False):
+        if not (self.lens_probe_forced or self.get_setting("result_probe", False)):
             return
         method = None
         try:

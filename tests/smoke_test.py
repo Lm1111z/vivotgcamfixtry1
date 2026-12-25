@@ -55,6 +55,15 @@ class Setting:
         self.__dict__.update(kw)
 
 
+class MenuItemData:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class MenuItemType:
+    DRAWER_MENU = "drawer"
+
+
 class BasePlugin:
     def __init__(self):
         self.settings = {}
@@ -74,6 +83,16 @@ class BasePlugin:
 
     def log(self, msg):
         self.logs.append(msg)
+
+    def add_menu_item(self, item):
+        if not hasattr(self, "menu_items"):
+            self.menu_items = []
+        self.menu_items.append(item)
+        return item.item_id
+
+    def remove_menu_item(self, item_id):
+        if hasattr(self, "menu_items"):
+            self.menu_items = [i for i in self.menu_items if i.item_id != item_id]
 
 
 class MethodHook:
@@ -124,7 +143,8 @@ class FakeParam:
 
 _module("android_utils", copy_to_clipboard=lambda *_: None,
         run_on_ui_thread=lambda *_: None)
-_module("base_plugin", BasePlugin=BasePlugin, MethodHook=MethodHook)
+_module("base_plugin", BasePlugin=BasePlugin, MethodHook=MethodHook,
+        MenuItemData=MenuItemData, MenuItemType=MenuItemType)
 _module("java", jarray=jarray, jclass=jclass, jfloat=jfloat, jint=jint)
 _module("ui")
 _module("ui.bulletin", BulletinHelper=_Any())
@@ -151,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.9"
+    assert mod.__version__ == "3.10"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -346,7 +366,7 @@ def main():
     plugin.zoom_min = plugin.zoom_max = None
     req = _Request()
     plugin.observe_repeating(req)
-    assert any("the camera is told 1.00x (the app reported no zoom of its own for it)" in line
+    assert any("never reported a zoom request of its own" in line
                for line in plugin.journal), plugin.journal
     plugin.observe_repeating(req)  # same ratio -> no new line
     assert len([line for line in plugin.journal if "the camera is told" in line]) == 1
@@ -446,13 +466,30 @@ def main():
     plugin.zoom_logged, plugin.zoom_min, plugin.zoom_max, plugin.nudge_sets = 1, 1.0, 4.0, 0
     plugin.zoom_summary()
     assert any("the request passed that point" in line for line in plugin.journal)
-    # an unmeasured request is called what it is: no invented lens verdict
+    # 3.10: a mismatch that is not our target is animation lag, not the plugin. The 3.9 journal
+    # printed "the camera is told 2.36x, although the app asked 2.45x: the plugin lifted it" — a
+    # lie, the lift never produces 2.36x. Small gaps stay silent, big ones are named as lag.
     plugin.journal = []
-    plugin.zoom_key, plugin.zoom_logged, plugin.zoom_last_ask = None, 0, None
-    plugin.zoom_session_key = None
-    req.ratio = 1.5
+    plugin.zoom_key, plugin.zoom_logged, plugin.zoom_last_ask = None, 0, 2.45
+    plugin.zoom_session_key, plugin.zoom_session_logged = None, 0
+    req.ratio = 1.30
     plugin.observe_repeating(req)
-    assert any("the app reported no zoom of its own" in line for line in plugin.journal)
+    assert any("this is not the plugin" in line and "1.30x" in line
+               for line in plugin.journal), plugin.journal
+    assert not any("the plugin lifted it" in line for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.zoom_last_ask, plugin.zoom_session_key = 2.45, None
+    req.ratio = 2.40                # a hair apart: the animation, nothing to report
+    plugin.observe_repeating(req)
+    assert plugin.journal == [], plugin.journal
+    plugin.journal, plugin.logged_once = [], set()
+    plugin.zoom_last_ask, plugin.zoom_session_key = None, None
+    req.ratio = 5.0                 # nothing measured: log_once, so exactly one line ever
+    plugin.observe_repeating(req)
+    plugin.zoom_session_key = None
+    req.ratio = 6.0
+    plugin.observe_repeating(req)
+    assert len([line for line in plugin.journal if "never reported a zoom request" in line]) == 1
     req.ratio = None
     plugin.observe_repeating(req)
     assert any("leaves CONTROL_ZOOM_RATIO unset" in line for line in plugin.journal)
@@ -499,6 +536,13 @@ def main():
     assert plugin.lifted_zoom(target) is None          # already lifted: no second line
     assert plugin.nudge_sets == 1 and len([x for x in plugin.journal if "is lifted to" in x]) == 1
     assert plugin.lifted_zoom(1.0) is None             # the 1x button stays on the main sensor
+    # 3.10: TELE_BAND 0.80 -> 0.92. The 3.9 journal lifted 401 requests in one recording because
+    # everything above 2.38x was pulled to 3.33x, including pinch values nowhere near telephoto.
+    assert plugin.lifted_zoom(2.45) is None            # a pinch, not a shot at the telephoto
+    assert plugin.nudge_sets == 1                      # it was not counted either
+    assert abs(plugin.lifted_zoom(2.74) - target) < 0.01
+    assert plugin.nudge_sets == 2
+    plugin.nudge_sets = 1                     # дальше считаем, что новых подъёмов не было
     assert plugin.lifted_zoom(4.0) is None             # already past the switch point
     assert plugin.lifted_zoom(float("nan")) is None    # the slider's "nothing chosen yet"
     assert plugin.nudge_sets == 1
@@ -554,7 +598,10 @@ def main():
     plugin.settings["tele_lift"] = True
     plugin.refresh_reach()
     assert plugin.reach_on is True
-    assert any("lifts the zoom request to 3.33x" in line for line in plugin.journal)
+    # 3.10 names the corridor in the journal: the 3.9 line only said "lifts to 3.33x", so the
+    # over-wide band (2.38x) stayed invisible while 401 requests were being pulled up.
+    assert any("the lift switch is on" in line and "2.73x to 3.33x goes out as 3.33x" in line
+               for line in plugin.journal), plugin.journal
     plugin.journal = []
     plugin.reach_on = None
     plugin.tele_ratio = 0.0
@@ -748,6 +795,8 @@ def main():
                "TELE_LIFT", "TELE_BAND", "tele_lift",
                "module readout", "the plugin lifted it", "def physical_lines",
                "result_probe", "lens map:", "LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID",
+               "this is not the plugin", "round_cam_vivo_probe", "TELE_BAND = 0.92",
+               "the lift switch is on", "toggle_lens_probe",
                "def observe_zoom", "def maybe_refresh_reach",
                "def zoom_gate", "def lifted_zoom", "def arm_lens_probe", "def zoom_summary",
                "com.exteragram.messenger.camera.CameraLensSwitcher",
@@ -755,8 +804,35 @@ def main():
                "app version", "не хукается"]
     for needle in needles:
         assert needle in src, needle
+    # 3.10: the lens readout is switched on by an app-menu item. Three journals in a row came
+    # with the readout off, because the plugin settings screen was never found on the phone.
+    ids = [i.item_id for i in plugin.menu_items]
+    assert "round_cam_vivo_log" in ids and "round_cam_vivo_probe" in ids, ids
+    assert any("the lens readout can be turned on from the app menu" in line
+               for line in plugin.journal), plugin.journal
+    journal_before = list(plugin.journal)   # ниже журнал чистится, а строки загрузки ещё нужны
+    plugin.journal = []
+    plugin.probe_ref, plugin.lens_probe_forced, plugin.settings["result_probe"] = False, False, False
+    plugin.toggle_lens_probe()
+    assert plugin.lens_probe_forced is True and plugin.probe_ref is None
+    assert plugin.settings["result_probe"] is True
+    assert any("readout is turned on from the menu" in line for line in plugin.journal), plugin.journal
+    plugin.toggle_lens_probe()
+    assert plugin.lens_probe_forced is False and plugin.probe_ref is False
+    assert any("readout is turned off from the menu" in line for line in plugin.journal)
+    # подписка ставится из меню даже с выключенным тумблером настроек
+    saved_field = mod.static_field
+    mod.static_field = lambda cls_name, name: "zoom-key" if name == "CONTROL_ZOOM_RATIO" else _Any()
+    plugin.probe_ref, plugin.find_capture_callback = None, lambda clazz: _Any()
+    plugin.lens_probe_forced = True
+    plugin.arm_lens_probe(_Callback())
+    assert plugin.probe_ref is not None and plugin.probe_ref is not False, plugin.probe_ref
+    plugin.lens_probe_forced = False
+    plugin.probe_ref = None
+    mod.static_field = saved_field
+    plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.9" in line for line in plugin.journal)
+    assert any("version 3.10" in line for line in plugin.journal)
     # 3.9: the report names the installed app version — that is what 3.8 misread as R8 renaming
     assert any("app version unknown" in line or "app " in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
