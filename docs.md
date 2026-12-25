@@ -76,6 +76,11 @@ if (mode == LENS_OPTICAL_STABILIZATION_MODE_ON) {
 Хук — `CameraDevice.createCaptureRequest(int)` (один вызов на сессию), а не
 `CaptureRequest$Builder.set` (горячий путь, вызов на каждый параметр).
 
+Важно: `android.hardware.camera2.CameraDevice` **абстрактный**, метод в нём только объявлен.
+Хук на объявление вызовы не перехватывает — нужен `android.hardware.camera2.impl.CameraDeviceImpl`
+(см. `IMPL_CLASSES` в `find_method`). Именно из-за этого в 2.3 хук молча не встал
+(`missing: createCaptureRequest`), и ключи не записались ни разу.
+
 ## Стабилизация №4: ключи запроса камеры — ОТКАЧЕНО в 2.1, вызывает нативный вылет
 
 В 1.8 и 2.0 запись ключей стабилизации в `CaptureRequest.Builder.set` дважды вылетала

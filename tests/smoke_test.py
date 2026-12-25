@@ -147,7 +147,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "2.3"
+    assert mod.__version__ == "2.4"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -277,11 +277,13 @@ def main():
     # the per-set hook (which crashed the HAL) must stay gone; keys go in once per session instead
     assert ("android.hardware.camera2.CaptureRequest$Builder", "set", 2) not in registered
     assert ("android.hardware.camera2.CameraDevice", "createCaptureRequest", 1) in registered
+    # the abstract class only declares the method; the hook has to reach CameraDeviceImpl
+    assert "android.hardware.camera2.impl.CameraDeviceImpl" in mod.IMPL_CLASSES[mod.CAMERA_DEVICE]
     assert not hasattr(mod, "CaptureKeyHook")
     assert not hasattr(plugin, "inject_capture_keys")
     assert hasattr(plugin, "apply_request_stabilization")
     assert plugin.absent == ()
-    assert any("version 2.3" in line for line in plugin.journal)
+    assert any("version 2.4" in line for line in plugin.journal)
     assert any("request keys written by the plugin" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
