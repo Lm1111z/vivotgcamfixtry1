@@ -1,5 +1,23 @@
 # Изменения
 
+## 2.1 — откат записи ключей в запрос камеры (вылеты), 30 FPS на тылу как новый рычаг
+
+2.0 вылетала при переключении на тыловую камеру. Два вылета подряд (1.8 и 2.0) совпали с записью
+ключей стабилизации в `CaptureRequest.Builder` — это нативный вылет в камере Vivo, из Python его
+не перехватить.
+
+- **Удалено целиком**: хук `CaptureRequest$Builder.set`, `CaptureKeyHook`, `inject_capture_keys()`,
+  `put_request_key()`, `capture_stab_mode()`, `note_capture_call()`, `same_key()`, `_INJECTING`,
+  `REQUEST_KEY_TRIES`, состояние `req_off` / `key_tries` / `key_written` / `capture_seen` и тумблер
+  «EIS ключами запроса камеры». В журнале: `stabilization path: CameraX native only (writing camera
+  request keys crashes the Vivo camera HAL, removed in 2.1)`.
+- Осталась безопасная часть: `StabilizationConfigHook` (приложение просит стабилизацию родным путём
+  CameraX) и `stab_over_dual` (бесшовный режим её не выключает).
+- **Новый тумблер `rear_no_60`** («30 FPS на тылу ради стабилизации», по умолчанию выкл):
+  `ConfigGetterHook` получил `rear_key`/`rear_label` и гасит расширенный диапазон FPS на тыловой
+  камере. EIS на многих телефонах работает только до 30 кадров.
+- Хуков снова 11, версия 2.1.
+
 ## 2.0 — запрос камеры собирается позже, чем заканчивается открытие
 
 Лог 1.9: вылетов нет, но впрыска тоже — ни `ON put into the rear capture request`, ни отказа.
