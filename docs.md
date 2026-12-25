@@ -51,6 +51,31 @@
 в файл попадают двойные кадры (визуально рывки). Поэтому `encoder_fps()` в этом случае возвращает
 `None`, а в журнал пишется `recording at 30 fps: …`.
 
+## Стабилизация №5 (2.3): один писатель и комбинация из Camera2-пути
+
+Что делает рабочий Camera2-путь приложения (`org/telegram/messenger/camera/Camera2Session.java`):
+
+```java
+if (mode == LENS_OPTICAL_STABILIZATION_MODE_ON) {
+    set(LENS_OPTICAL_STABILIZATION_MODE, ON);
+    set(CONTROL_VIDEO_STABILIZATION_MODE, OFF);      // электронная гасится
+} else if (mode == CONTROL_VIDEO_STABILIZATION_MODE_ON) {
+    set(CONTROL_VIDEO_STABILIZATION_MODE, ON);
+    set(LENS_OPTICAL_STABILIZATION_MODE, OFF);
+}
+```
+
+Отсюда две поправки к прежним попыткам:
+
+1. **Комбинация**: оптика + выключенная электронная, а не «EIS + OIS одновременно» и не
+   `PREVIEW_STABILIZATION` (его Vivo игнорирует).
+2. **Один писатель**: раньше в один и тот же ключ писали и CameraX (через `PREVIEW_STABILIZATION`),
+   и плагин — в 1.8/2.0 это валило HAL. Теперь `getCameraStabilization()` → `false` на время
+   открытия камеры кружка, CameraX в запрос не лезет, ключи ставит только плагин.
+
+Хук — `CameraDevice.createCaptureRequest(int)` (один вызов на сессию), а не
+`CaptureRequest$Builder.set` (горячий путь, вызов на каждый параметр).
+
 ## Стабилизация №4: ключи запроса камеры — ОТКАЧЕНО в 2.1, вызывает нативный вылет
 
 В 1.8 и 2.0 запись ключей стабилизации в `CaptureRequest.Builder.set` дважды вылетала

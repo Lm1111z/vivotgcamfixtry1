@@ -19,7 +19,7 @@ __description__ = (
     "open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "2.2"
+__version__ = "2.3"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -58,10 +58,12 @@ CAMERA2_INTEROP = "androidx.camera.camera2.interop.Camera2Interop$Extender"
 CAMERA2_INFO = "androidx.camera.camera2.interop.Camera2CameraInfo"
 CAMERA_CHARS = "android.hardware.camera2.CameraCharacteristics"
 CAPTURE_REQUEST = "android.hardware.camera2.CaptureRequest"
+CAMERA_DEVICE = "android.hardware.camera2.CameraDevice"
 
 # CameraMetadata: LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1 (в 1.5 было наоборот)
 LENS_FACING_FRONT = 0
 LENS_FACING_BACK = 1
+STAB_OFF = 0                    # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
 STAB_ON = 1                     # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
 STAB_PREVIEW = 2                # ..._MODE_PREVIEW_STABILIZATION, с Android 13
 OPTICAL_ON = 1                  # CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
@@ -100,6 +102,7 @@ OPTIONAL = {
     "build": "force_stab",
     "buildPreview": None,
     "setPreviewStabilizationEnabled": None,
+    "createCaptureRequest": "force_stab",
 }
 
 DUAL_AS_APP, DUAL_OFF, DUAL_ON = 0, 1, 2
@@ -444,12 +447,14 @@ class ConfigGetterHook(MethodHook):
 
 
 class StabilizationConfigHook(MethodHook):
-    """ExteraConfig.getCameraStabilization(): пока камера открывается, говорим приложению
-    «стабилизация включена». Тогда CameraX сам включает её родным путём (PREVIEW_STABILIZATION),
-    а не через Camera2Interop, которого в этой сборке может не быть.
+    """ExteraConfig.getCameraStabilization(): пока открывается камера кружка, отвечаем «выключено».
 
-    Фронталка с включённым «Без стабилизации» получает «выключено». На экране настроек
-    приложение видит настоящее значение, потому что ctx пуст."""
+    Приложению стабилизация больше не нужна: CameraX ставит в запрос только
+    PREVIEW_STABILIZATION, который этот телефон игнорирует, а когда он что-то пишет в запрос,
+    плагину приходится спорить с ним за тот же ключ (в 1.8 и 2.0 это валило камеру).
+    Поэтому CameraX отводим в сторону, а ключи ставим сами — ровно как рабочий путь Camera2.
+
+    На экране настроек приложение видит настоящее значение: ctx там пуст."""
 
     def __init__(self, plugin):
         self.plugin = plugin
@@ -459,16 +464,12 @@ class StabilizationConfigHook(MethodHook):
             if not self.plugin.ctx:
                 return
             c = self.plugin.ctx[-1]
-            if self.plugin.get_setting("force_stab", True) is False:
-                return
-            if is_front(c["s"]) and self.plugin.get_setting("front_no_stab", False):
-                param.setResult(False)
-                c["applied"].add("stabilization off")
+            if not self.plugin.get_setting("force_stab", True):
                 return
             if is_dual(c["s"]):
                 return  # в бесшовном режиме приложение всё равно гасит её само
-            param.setResult(True)
-            c["applied"].add("stabilization on")
+            param.setResult(False)
+            c["applied"].add("CameraX out of the way")
         except Exception as e:
             self.plugin.log_once("stab-config", f"stabilization setting: {e}")
 
@@ -566,6 +567,23 @@ class LensStopsHook(MethodHook):
             self.plugin.log_once("stops-err", f"zoom buttons: {e}")
 
 
+class CameraDeviceHook(MethodHook):
+    """CameraDevice.createCaptureRequest(int): готовый билдер запроса камеры.
+
+    Ставим в него стабилизацию сами — как это делает Camera2Session приложения:
+    оптическая включена, электронная выключена. Именно эта комбинация на Vivo X300
+    даёт «как вкопанную» картинку. Хук один на сессию, а не на каждый set."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            self.plugin.apply_request_stabilization(param.getResult())
+        except Exception as e:
+            self.plugin.log_once("device-hook", f"capture request: {e}")
+
+
 class SweepHook(MethodHook):
     """PyObject.sweepNative(): раз в 10 с приложение убирает память плагинов и на 0,1–0,2 с
     останавливает Python. Потоки записи кружка в это время ждут, и кружок теряет кадры."""
@@ -625,6 +643,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.sweep_since = None
         self.journal = []
         self.logged_once = set()
+        self.stab_written = False # ключи стабилизации уже записаны в запрос этой камеры
         self.selector = None      # камера, для которой собирается превью
         self.selector_at = 0.0
         self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
@@ -644,6 +663,7 @@ class RoundCamVivoPlugin(BasePlugin):
             (ROUND_VIEW, "resolveEncoderFrameRate", 0, EncoderFpsHook(self)),
             (SESSION, "sortRoundPreviewSizes", 3, PreviewSizesHook(self)),
             (LENS_STOPS, "opticalZoomRatios", 3, LensStopsHook(self)),
+            (CAMERA_DEVICE, "createCaptureRequest", 1, CameraDeviceHook(self)),
             (PYOBJECT, "sweepNative", 0, SweepHook(self)),
         )
         refs, absent = [], []
@@ -676,8 +696,8 @@ class RoundCamVivoPlugin(BasePlugin):
                      + " (the plugin works with Camera X only)")
         self.log_msg("app stabilization setting: " + self.app_stabilization())
         if self.get_setting("force_stab", True):
-            self.log_msg("stabilization path: CameraX native only"
-                         " (writing camera request keys crashes the Vivo camera HAL, removed in 2.1)")
+            self.log_msg("stabilization path: request keys written by the plugin, "
+                         "CameraX kept out of the way (same key set as the app's Camera2 path)")
         for line in self.camera_report().split(" | "):
             self.log_msg(line)
         self.add_log_menu_item()
@@ -798,16 +818,18 @@ class RoundCamVivoPlugin(BasePlugin):
                 lambda: Header(text=tr("Стабилизация", "Stabilization")),
                 lambda: Switch(key="force_stab", default=True,
                                text=tr("Принудительная стабилизация", "Force stabilization"),
-                               subtext=tr("Плагин говорит приложению «стабилизация включена» и включает родную "
-                                          "стабилизацию CameraX (PREVIEW_STABILIZATION), а если камера её не умеет — "
-                                          "ставит обычный EIS через Camera2Interop. На фронталку и на основную",
-                                          "The plugin tells the app stabilization is on and enables CameraX native "
-                                          "stabilization (PREVIEW_STABILIZATION); if the camera has none, it sets "
-                                          "plain EIS through Camera2Interop. On both cameras")),
+                               subtext=tr("Плагин ставит стабилизацию в запрос камеры так же, как Camera2-путь "
+                                          "самого приложения: оптика включена, электронная выключена. На Vivo X300 "
+                                          "это единственная комбинация, которая реально работает",
+                                          "The plugin puts stabilization into the camera request the same way the "
+                                          "app's own Camera2 path does: optics on, electronic off. On the Vivo X300 "
+                                          "this is the only combination that actually works")),
                 lambda: Switch(key="ois", default=True,
                                text=tr("Оптическая стабилизация (OIS)", "Optical stabilization (OIS)"),
-                               subtext=tr("Включается, только если камера её умеет",
-                                          "Applied only if the camera supports it")),
+                               subtext=tr("Как в Camera2-пути приложения: оптика включена, электронная выключена. "
+                                          "Выключите, чтобы сравнить с чисто электронной стабилизацией",
+                                          "Same as the app's Camera2 path: optics on, electronic off. Turn it off "
+                                          "to compare with electronic stabilization alone")),
                 lambda: Header(text=tr("Основная камера", "Rear camera")),
                 lambda: Switch(key="tele_stop", default=False,
                                text=tr("Кнопка телевика на 5× (Pixel)", "Telephoto button at 5× (Pixel)"),
@@ -1090,13 +1112,9 @@ class RoundCamVivoPlugin(BasePlugin):
             if self.ctx:
                 self.ctx[-1]["applied"].add("stabilization by the app")
         else:
-            chars = self.camera_characteristics()
-            mode = self.stab_mode(chars) if chars is not None else None
-            hint = ""
-            if mode is None or mode[0] != STAB_PREVIEW:
-                hint = " (the camera has no preview stabilization)"
-            self.log_once(f"stab-app-off-{faces}-{bool(mode)}",
-                          f"stabilization: the app built the {faces} preview without it{hint}")
+            self.log_once(f"stab-app-off-{faces}",
+                          f"stabilization: CameraX left it out on the {faces} camera, "
+                          "the plugin writes the request keys instead")
 
     def stab_mode(self, chars):
         """(значение, имя) режима стабилизации для этой камеры или None, если она её не умеет."""
@@ -1137,6 +1155,57 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception:
             return False
 
+    def request_stab_plan(self, chars):
+        """Что писать в запрос камеры: (список (ключ, значение, подпись), текст для журнала)."""
+        stab_key = static_field(CAPTURE_REQUEST, "CONTROL_VIDEO_STABILIZATION_MODE")
+        ois_key = static_field(CAPTURE_REQUEST, "LENS_OPTICAL_STABILIZATION_MODE")
+        modes = int_list(chars.get(static_field(CAMERA_CHARS, "CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES")))
+        optical = int_list(chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
+        if OPTICAL_ON in optical and self.get_setting("ois", True):
+            # как Camera2Session: оптика работает, электронная гасится — они мешают друг другу
+            return ([(ois_key, OPTICAL_ON, "optical stabilization on"),
+                     (stab_key, STAB_OFF, "electronic stabilization off")],
+                    "optical stabilization on, electronic off (same as the app's Camera2 path)")
+        if STAB_ON in modes:
+            return ([(stab_key, STAB_ON, "EIS on")], "electronic stabilization on")
+        return None, None
+
+    def apply_request_stabilization(self, builder):
+        """Стабилизация в билдер запроса камеры: только тыл, один раз на открытие камеры."""
+        if builder is None or self.stab_written:
+            return
+        if not self.get_setting("force_stab", True):
+            return
+        if not self.ctx and (self.active is None or is_closed(self.active)):
+            return  # кружок не открывается и не открыт — чужие камеры не трогаем
+        session = self.session()
+        if session is None:
+            return
+        if is_front(session):
+            self.log_once("device-front", "stabilization: the front camera is left to CameraX")
+            return
+        chars = self.camera_characteristics()
+        if chars is None:
+            self.log_once("device-cam", "stabilization: camera is not identified for the capture request")
+            return
+        plan, text = self.request_stab_plan(chars)
+        if plan is None:
+            self.log_once("device-none", "stabilization: the rear camera offers no stabilization mode")
+            return
+        self.stab_written = True
+        written = []
+        for key, value, label in plan:
+            try:
+                builder.set(key, boxed(value))
+                written.append(label)
+            except Exception as e:
+                self.log_once(f"device-fail-{label}", f"stabilization: the camera refused {label} "
+                                                      f"({one_line(e, 100)})")
+        if written:
+            self.log_msg("stabilization: " + text)
+            if self.ctx:
+                self.ctx[-1]["applied"].add(text)
+
     def inject_stabilization(self, builder):
         """Стабилизация для превью, которое сейчас соберётся. Камеру не опознали — не трогаем."""
         if not self.get_setting("force_stab", True):
@@ -1176,6 +1245,7 @@ class RoundCamVivoPlugin(BasePlugin):
     # ---------- открытие и закрытие камеры ----------
     def bind_begin(self, session):
         self.active = session
+        self.stab_written = False
         self.ctx.append({"s": session, "t0": now(), "applied": set()})
 
     def bind_end(self, session):

@@ -1,4 +1,4 @@
-# Round Cam Fix (Vivo) 2.2 — камера кружков для Vivo X300
+# Round Cam Fix (Vivo) 2.3 — камера кружков для Vivo X300
 
 Плагин для **AyuGram / exteraGram** (движок плагинов, клиент ≥ 13.1.1), который правит съёмку
 кружков в режиме **Camera X**. Это исправленная версия плагина **Round Cam Fix (Pixel) 1.2**
@@ -15,6 +15,29 @@
    раз в 10 секунд, отключённые 60 FPS на фронталке.
 
 ---
+
+## Что нового в 2.3 (после 2.2)
+
+Вы проверили Camera2-путь: стабилизация там «как вкопанная». В исходниках приложения видно, почему —
+`Camera2Session` при доступной оптической стабилизации делает так:
+
+```java
+captureRequestBuilder.set(LENS_OPTICAL_STABILIZATION_MODE, ON);
+captureRequestBuilder.set(CONTROL_VIDEO_STABILIZATION_MODE, OFF);   // электронную гасит
+```
+
+То есть работает **оптика**, а электронная не просто не нужна — она мешает. В 2.3 плагин делает
+ровно то же самое, но для CameraX-сессии:
+
+1. **Новый хук `CameraDevice.createCaptureRequest(int)`** — один вызов на сессию (а не на каждый
+   `set`, который в 1.8/2.0 ронял приложение). В готовый билдер запроса плагин ставит
+   `LENS_OPTICAL_STABILIZATION_MODE = ON` и `CONTROL_VIDEO_STABILIZATION_MODE = OFF`.
+2. **CameraX отведён в сторону:** на время открытия камеры кружка `getCameraStabilization()` → `false`,
+   поэтому CameraX больше не пишет в запрос свой `PREVIEW_STABILIZATION` и не спорит за тот же ключ.
+3. Только тыловая камера, один раз на открытие. Журнал:
+   `stabilization: optical stabilization on, electronic off (same as the app's Camera2 path)`.
+4. Если выключить тумблер «Оптическая стабилизация (OIS)» — плагин поставит вместо неё чисто
+   электронную (`EIS on`), чтобы можно было сравнить два варианта в один тап.
 
 ## Что нового в 2.2 (после 2.1)
 
@@ -190,7 +213,7 @@ the rear camera`), но Vivo её молча игнорирует — карти
    https://github.com/Lm1111z/vivotgcamfixtry1
    ```
 
-4. Установите **Round Cam Fix (Vivo) 2.2** и включите его.
+4. Установите **Round Cam Fix (Vivo) 2.3** и включите его.
 5. Проверьте: Настройки → **Чаты → Камера → Тип камеры: Camera X**.
 
 В самом плагине всё уже настроено под Vivo — трогать тумблеры не нужно.
