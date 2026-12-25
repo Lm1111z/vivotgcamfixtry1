@@ -151,7 +151,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.2"
+    assert mod.__version__ == "3.3"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -224,6 +224,9 @@ def main():
     # the Vivo X300 truth: 0.65× is the ultrawide, 3× is the periscope, there is no 6× module
     assert plugin.lens_name(0.65) == "ultrawide" and plugin.lens_name(1.0) == "main"
     assert plugin.lens_name(3.0) == "telephoto" and plugin.lens_name(6.0) == "telephoto crop"
+    # physical=none on the X300: above 1x there is no lens behind the button, only a sensor crop
+    assert plugin.lens_name(0.65, False) == "wider FOV" and plugin.lens_name(3.0, False) == "digital crop"
+    assert plugin.lens_name(10.0, False) == "digital crop"
     plugin.settings = {}
 
     # with the rear forced to 30 fps the encoder must not be pushed to 60 (double frames in the file)
@@ -368,13 +371,16 @@ def main():
     assert not hasattr(mod, "CaptureKeyHook")
     assert not hasattr(plugin, "inject_capture_keys")
     assert hasattr(plugin, "apply_request_stabilization") and hasattr(plugin, "stab_summary")
-    # 3.2: the hot path must not ask Java per frame, and the camera report must name physical modules
+    # 3.2/3.3: the hot path must not ask Java per frame, and the camera report has to name
+    # the sub-cameras (physical=none vs error) plus what the HAL is capable of
     src = open(PLUGIN, encoding="utf-8").read()
-    for needle in ("NO_PLAN", "STAB_RECHECK", "getPhysicalCameraCharacteristics",
-                   '"physical=" + (",".join(physical) if physical else "none")', "camera ids: "):
+    needles = ["NO_PLAN", "STAB_RECHECK", "getPhysicalCameraCharacteristics",
+               "def camera_shape", "self.stream_note", "REQUEST_AVAILABLE_CAPABILITIES",
+               "getOutputSizes", "logical=", "streams=", "physical=", "camera ids: "]
+    for needle in needles:
         assert needle in src, needle
     assert plugin.absent == ()
-    assert any("version 3.2" in line for line in plugin.journal)
+    assert any("version 3.3" in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
