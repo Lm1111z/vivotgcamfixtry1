@@ -17,7 +17,7 @@ __description__ = (
     "from the periscope or a crop. App menu: \"log\" and \"lens readout (on/off)\"."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.16"
+__version__ = "3.17"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -104,6 +104,8 @@ TELE_STREAM_TRIES = 3     # сколько сессий с перископны�
 TELE_VERDICT_FRAMES = 15
 # Доля кадров на телевике, которые обязаны прийти с cam 3, чтобы итог назвать «перископом».
 TELE_VERDICT_SHARE = 0.9
+# 3.17: через сколько мс после входа в коридор 3× просим приложение пересобрать превью
+TELE_REBIND_DELAY_MS = 300
 NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
 SDK_TIRAMISU = 33
 
@@ -996,6 +998,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.lift_sent_max = None
         self.lens_range = {}        # id модуля -> (мин, макс) крата, на котором он стримил
         self.tele_frames = {}       # id модуля -> кадры записи на крате телевика; сбрасывает round_verdict при закрытии
+        self.tele_rebinds = 0       # 3.17: сколько раз за этот заход в коридор 3× попросили пересборку превью
         self.phys_keys = None     # ключи запроса, доступные для физических камер
         self.reach_on = None      # тумблер tele_lift, перечитывается раз в STAB_RECHECK
         self.reach_front = True   # открыта ли фронталка: по умолчанию «да», то есть не поднимаем
@@ -1289,8 +1292,8 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "Raises the zoom request above 3x. Off: the logs show the phone does not switch to the periscope this way, it only crops the main sensor. Turn on to test another build.")),
                 lambda: Switch(key="tele_stream", default=True,
                                text=tr("Перископ размером кадра", "Ask for the periscope by size"),
-                               subtext=tr("Только при зуме от 3×: ставит размер 4096×3072 (его умеет только перископ) первым в списке превью. На 1× и на фронталке не трогает. Закрывается сам после трёх неудач.",
-                                          "Only at 3x and above: puts 4096x3072 (only the periscope offers it) first in the preview list. Left alone at 1x and on the front camera. Closes itself after three misses.")),
+                               subtext=tr("Только при зуме от 3×: один раз за заход в 3× просит приложение пересобрать превью с размером 4096×3072 (его умеет только перископ). Запись на миг замрёт. На 1× и на фронталке не трогает. Закрывается сам после трёх неудач.",
+                                          "Only at 3x and above: once per visit to 3x it asks the app to rebuild the preview at 4096x3072 (only the periscope offers it). The video pauses for a moment. Left alone at 1x and on the front camera. Closes itself after three misses.")),
                 lambda: Switch(key="round_verdict", default=True,
                                text=tr("Итог по кружку на 3× плашкой", "Verdict banner for 3x round video"),
                                subtext=tr("В конце записи на 3× показывает, снят ли кружок перископом или кропом основного модуля. Нужно чтение модулей.",
@@ -2077,6 +2080,7 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception:
             return
         self.observe_zoom(value, where)
+        self.maybe_tele_rebind(value)
         lifted = self.lifted_zoom(value)
         if lifted is not None:
             param.args[0] = jfloat(lifted)
@@ -2096,6 +2100,41 @@ class RoundCamVivoPlugin(BasePlugin):
         if self.zoom_logged <= ZOOM_LOG_MAX:
             self.zoom_printed += 1
             self.log_msg(f"zoom: the app asks for {value:.2f}x ({where})")
+
+    def maybe_tele_rebind(self, value):
+        """3.17: зум зашёл в коридор 3× — просим приложение пересобрать превью один раз.
+
+        Перископный размер ставится в список размеров только при сборке превью. Журналы 3.14–3.16
+        показали: приложение собирает превью только при открытии камеры, а зум 3× во время записи
+        ничего не пересобирает. Поэтому один раз за заход в коридор просим перезапуск камеры
+        (rebindCamera — тот же вызов, что плагин делает при сбое). Цена — короткая пауза в записи.
+        Если зум уходит ниже коридора, счётчик сбрасывается: следующий заход снова даст одну попытку."""
+        if value != value or not self.tele_ratio:
+            return
+        if value < self.tele_ratio * TELE_BAND:
+            self.tele_rebinds = 0
+            return
+        if self.tele_rebinds or self.size_closed or not self.get_setting("tele_stream", True):
+            return
+        self.tele_rebinds += 1
+        run_on_ui_thread(lambda: self.tele_rebind(value), TELE_REBIND_DELAY_MS)
+
+    def tele_rebind(self, value):
+        """Сам перезапуск — на UI-потоке, уже после того, как приложение вернулось из setZoomRatio."""
+        session = self.ctx[-1]["s"] if self.ctx else self.active
+        if session is None or is_closed(session) or is_front(session) or is_dual(session):
+            self.log_msg(f"frame size: no rebuild at {value:.2f}x — the round camera is not open on the rear now")
+            return
+        rebind = find_method(SESSION, "rebindCamera")
+        if rebind is None:
+            self.log_msg("frame size: no rebuild — this build has no rebindCamera")
+            return
+        self.log_msg(f"frame size: the zoom reached the telephoto corridor at {value:.2f}x — asking the app "
+                     "to rebuild the preview, so the periscope size can go first (the video may pause)")
+        try:
+            invoke_no_args(rebind, session)
+        except Exception as e:
+            self.log_msg(f"frame size: the rebuild was refused ({one_line(e, 80)})")
 
     def lift_target(self):
         """Крат, который плагин подставляет вместо запроса приложения, или 0.0."""

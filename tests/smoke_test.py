@@ -171,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.16"
+    assert mod.__version__ == "3.17"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -1300,7 +1300,7 @@ def main():
     mod.static_field = saved_field
     plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.16" in line for line in plugin.journal)
+    assert any("version 3.17" in line for line in plugin.journal)
     # 3.14: состояние рычага размера обязано быть видно в журнале — иначе «не сработало» и
     # «не включено» неотличимы
     assert any("periscope size lever on" in line for line in plugin.journal), plugin.journal
@@ -1482,6 +1482,57 @@ def main():
         plugin.tele_pid = "3"
     finally:
         mod.BulletinHelper = saved_toast
+    plugin.ctx = []
+    plugin.clear_state()
+
+    # 3.17: один заход в коридор 3× — одна просьба пересобрать превью; уход ниже 3× даёт новый заход
+    plugin.clear_state()
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.settings["tele_stream"] = True
+    scheduled = []
+    saved_ui, saved_find, saved_inv = mod.run_on_ui_thread, mod.find_method, mod.invoke_no_args
+    mod.run_on_ui_thread = lambda fn, delay: scheduled.append((fn, delay))
+    try:
+        plugin.maybe_tele_rebind(1.0)
+        assert scheduled == [], scheduled
+        plugin.maybe_tele_rebind(2.96)
+        plugin.maybe_tele_rebind(3.2)
+        plugin.maybe_tele_rebind(2.9)
+        assert len(scheduled) == 1 and scheduled[0][1] == mod.TELE_REBIND_DELAY_MS, scheduled
+        plugin.maybe_tele_rebind(1.5)          # ушли ниже коридора: счётчик сброшен
+        plugin.maybe_tele_rebind(3.0)
+        assert len(scheduled) == 2, scheduled
+        plugin.maybe_tele_rebind(1.5)
+        plugin.settings["tele_stream"] = False  # рычаг выключен — не просим ничего
+        plugin.maybe_tele_rebind(3.0)
+        assert len(scheduled) == 2, scheduled
+        plugin.settings["tele_stream"] = True
+        plugin.size_closed = True               # рычаг закрыт после трёх неудач — тоже не просим
+        plugin.maybe_tele_rebind(1.5)
+        plugin.maybe_tele_rebind(3.0)
+        assert len(scheduled) == 2, scheduled
+        plugin.size_closed = False
+
+        # сам перезапуск: rebindCamera у текущей сессии и понятная строка в журнале
+        calls = []
+        plugin.journal = []
+        plugin.zoom_last_ask = 2.96
+        mod.find_method = lambda cls, name, n=0: ("rebind", name) if name == "rebindCamera" else None
+        mod.invoke_no_args = lambda method, obj: calls.append(method)
+        plugin.tele_rebind(2.96)
+        assert calls == [("rebind", "rebindCamera")], calls
+        assert any("asking the app to rebuild the preview" in l for l in plugin.journal), plugin.journal
+
+        # приложение отказало: строка в журнале, без падения
+        plugin.journal = []
+        def refuse(method, obj):
+            raise RuntimeError("refused")
+        mod.invoke_no_args = refuse
+        plugin.tele_rebind(2.96)
+        assert any("the rebuild was refused" in l for l in plugin.journal), plugin.journal
+    finally:
+        mod.run_on_ui_thread, mod.find_method, mod.invoke_no_args = saved_ui, saved_find, saved_inv
     plugin.ctx = []
     plugin.clear_state()
 

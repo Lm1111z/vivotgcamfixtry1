@@ -7,16 +7,16 @@
     {
       "id": "round_cam_vivo",
       "name": "Round Cam Fix (Vivo)",
-      "version": "3.16",
+      "version": "3.17",
       "file": "round_cam_vivo.plugin",
-      "sha256": "158dc4466acb2632fd8a9c4663218dfdfa7ef00932ac88f03ac481dfd4beb92d",
-      "size": 181914,
+      "sha256": "b956448fff28565411e049f3cba38dda264c3dc43998f8e16be550269ad5ae54",
+      "size": 184956,
       "description": "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X. Стабилизация: плагин пишет в запрос камеры те же ключи, что Camera2-путь приложения (оптика включена, электронная выключена), и дрожание кадра пропадает. Кнопки зума остаются родными, фронталка и бесшовное переключение не ломаются, не открывшаяся камера перезапускается сама. Телевик: по журналам кнопка 3× на Vivo X300 берёт основной модуль с кропом, а не перископ 3× (70 мм). Плагин пишет в журнал, каким модулем отвечает камера, и после записи на 3× показывает, снят ли кружок перископом или кропом. Меню приложения: «журнал» и «чтение модулей (вкл/выкл)».\n\nEN: Video message camera fix for Vivo X300 and other Camera X phones. Stabilization: the plugin writes the same keys into the camera request as the app's Camera2 path (optics on, electronic off), which stops the frame from shaking. The zoom buttons stay native, the front camera and seamless switching keep working, and a camera that fails to open restarts itself. Telephoto: according to the logs, the 3x button on Vivo X300 uses the main module with a crop, not the 3x periscope (70 mm). The plugin logs which module streams and, after a 3x recording, shows whether the round video came from the periscope or a crop. App menu: \"log\" and \"lens readout (on/off)\".",
       "author": "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300",
       "category": [
         "media"
       ],
-      "updated_at": "2026-12-25T18:08:05Z",
+      "updated_at": "2026-12-25T18:15:17Z",
       "app_version": ">=13.1.1"
     }
   ]
