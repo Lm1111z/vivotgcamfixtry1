@@ -421,3 +421,74 @@ camera ID that can only be used as part of a logical multi-camera»). Запас
 Разметка `camera_line` → (строка, строки суб-модулей) появилась потому, что `one_line()` режет
 на 280: в 3.5 `cam 3` и `cam 4` превратились в `via=ma…`. Урок: телеметрия, которую не видно,
 хуже отсутствие телеметрии.
+
+## 3.7: где именно правится зум, и что закрыто наглухо
+
+Данные журнала 3.6 (V2509A, Android 17), которые всё решили:
+
+```
+zoom: the session asks for 1.00x → … 1.27x → 2.06x → 2.54x → 2.71x → 2.80x → 2.86x → 2.91x → 2.94x → 2.96x
+cam 2: via=manager, focal=6.25mm, equiv≈24mm, ratio=1.00x, ois=on, streams=52, max=4080x3072@30fps
+cam 3: via=manager, focal=13.3mm, equiv≈70mm, ratio=2.97x, ois=on, streams=36, max=4096x3072@30fps
+cam 4: via=manager, focal=2.32mm, equiv≈15mm, ratio=0.65x, ois=-,  streams=36, max=4080x3060@30fps
+camera 0: …, zoom=0.67-10.0x, physical=2,3,4, phys_keys=0, logical=yes
+```
+
+Приложение зум **отправляет** (рампа 1,00 → 2,96 за ~300 мс — это анимация кнопки 3×), и
+останавливается на сотые доли ниже оптического отношения перископа (2,97). Значит править надо
+число в запросе, а не искать спрятанный модуль.
+
+### Что разрешено приложению (проверено по reference Android)
+
+| Механизм | Статус | Почему |
+|---|---|---|
+| `CameraManager.getCameraCharacteristics("<physical id>")` | ✅ работает | «From API level 29 … can also be used to query the capabilities of physical cameras». Дало `via=manager` и все числа cam 2/3/4 |
+| `CameraCharacteristics.getActivePhysicalId(request)` | ❌ нет в публичном API | в списке методов класса его нет (есть `getPhysicalCameraIds`, `getAvailablePhysicalCameraRequestKeys`, `getRecommendedStreamConfigurationMap`…) — журнал 3.6 показывал `module ? (…no attribute…)` |
+| `new CaptureRequest.Builder(existingRequest)` (клон готового запроса) | ❌ конструктор скрыт | у `CaptureRequest.Builder` в reference **нет ни одного публичного конструктора** — только методы. То есть в `setRepeatingRequest` запрос уже не переписать |
+| `CaptureRequest.Builder.set(key, value)` до `build()` | ✅ единственная рабочая точка | отсюда хук 14: `CaptureRequest$Builder.build()` (before), где билдер ещё живой |
+| `setPhysicalCameraKey(...)` / `OutputConfiguration.setPhysicalCameraId()` | ❌ закрыто этим телефоном | `phys_keys=0` — HAL не выдал ни одного ключа для физических камер; плюс по AOSP физические потоки — только bayer/monochrome |
+| `CameraCaptureSession.getDevice()` | ✅ публичный (API 21) | на будущее: по нему можно узнать id камеры сессии, если понадобится точнее, чем `is_front(session)` |
+
+### Как устроен подъём зума
+
+`nudge_zoom(builder)` вызывается из `before_hooked_method` хука `build()`:
+
+1. дешёвые выходы: пустой билдер / был отказ камеры / теле-кандидат не найден;
+2. `maybe_refresh_reach()` раз в `STAB_RECHECK` перечитывает тумблер и **камера ли это тыловая**
+   (`self.session()` + `is_front`); не опознали — считаем фронтальной и ничего не делаем;
+3. коридор: поднимаем только если `tele_ratio × TELE_BAND ≤ value < tele_ratio × (1 + TELE_LIFT)`,
+   то есть 2,38× … 3,33× для X300. `1×`, `0,7×` и уже большие краты не трогаем;
+4. запись `CONTROL_ZOOM_RATIO` значением `java.lang.Float` (`boxed_float()`) — тип пишется в
+   журнал один раз, на первой записи;
+5. исключение = одна попытка и полный отступ (`reach_off = True`), чтобы не тормозить кадры.
+
+Лимиты журнала: `ZOOM_LOG_MAX = 26`, дедупликация по 0,1×, плюс одна строка `zoom summary`
+в конце записи — в ней плато и число поднятых запросов видны всегда, даже если рампа съела лимит.
+
+### Эксперимент и его читка
+
+Тумблер выключен по умолчанию, потому что гипотеза одна из двух:
+
+- **A. порога не хватало** → с тумблером 3× резко становится резче (перископ включился);
+- **B. HAL переключается позже** (например, с 4×) → разницы нет, и `zoom summary` покажет верх
+  запроса; тогда поднимаем сильнее или переходим к размеру потока;
+- **C. перископ работал и при 2,96** → с тумблером станет чуть **хуже** (добавится 12 % цифрового
+  кропа поверх телевика). Это тоже ответ: значит вопрос только в потоке/битрейте.
+
+Отличить A от C по одному только журналу нельзя — `getActivePhysicalId` недоступен, — поэтому
+в эксперименте участвует глаз пользователя. Это неудобно, но честно: плагин не умеет читать то,
+чего Android приложению не отдаёт.
+
+### Почему строка 3.6 «the request asks for 1.00x» была бесполезна
+
+`CameraDevice.createCaptureRequest` возвращает **шаблон** (`TEMPLATE_PREVIEW`), поля в него
+кладёт вызывающий. CameraX пишет зум в уже собранный билдер, поэтому значение в шаблоне —
+вечно 1.00x. Хук на `build()` решает ту же задачу без ложных показаний; наблюдение в шаблоне
+в 3.7 удалено.
+
+### Почему дубли в `caps=` вообще появились
+
+`REQUEST_AVAILABLE_CAPABILITIES` у обеих камер Vivo содержало номер 4 два раза, а имя для 4 в
+таблице `CameraMetadata` одно — `yuv_reprocessing`. С 3.7 дубли схлопываются, но не исчезают
+бесследно: в конце строки появляется `(+1 repeated by the HAL)`. Правило: телеметрия обязана
+показывать сомнение, а не прятать его.

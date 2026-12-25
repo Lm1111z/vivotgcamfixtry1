@@ -1,5 +1,46 @@
 # Изменения
 
+## 3.7 — приложение зум просит: измерено, и добавлен тумблер «Телевик в упор»
+
+Журнал 3.6 на V2509A (Android 17) показал рампу настоящего запроса:
+`1.00x → 1.04x → 1.27x → 2.06x → 2.54x → 2.71x → 2.80x → 2.86x → 2.91x → 2.94x → 2.96x`,
+при этом отчёт по модулям дал `cam 3: via=manager, focal=13.3mm, equiv≈70mm, ratio=2.97x,
+ois=on` и `phys_keys=0`. Вывод: кнопка 3× **действительно** просит у камеры приближение, но
+останавливается на 2,96 — на сотые доли ниже оптического отношения перископа, а прикрепить поток
+к модулю напрямую нельзя (`phys_keys=0`, плюс правила AOSP: физические потоки — только
+bayer/monochrome). Отсюда мыло: HAL дописывает кроп основного сенсора.
+
+- **Хук 14: `CaptureRequest$Builder.build()`** — `ZoomReachHook`. Единственная точка, где зум
+  ещё правится: `createCaptureRequest` — шаблон, `setRepeatingRequest` получает неизменяемый
+  `CaptureRequest`.
+- **Тумблер `tele_reach` («Телевик в упор»), по умолчанию выключен.** Для **тыловой** камеры и
+  запросов в коридоре `2,38× … 3,33×` поднимает `CONTROL_ZOOM_RATIO` до
+  `tele_ratio × (1 + TELE_LIFT) = 2,97 × 1,12 ≈ 3,33×`. `0,7×` и `1×` не трогает, фронталку
+  не трогает (пока камера не опознана как тыловая — тоже не трогает), кнопки остаются родными.
+- `boxed_float()`: значение упаковывается в `java.lang.Float` (Key<Float> не принимает
+  `java.lang.Double` — тот же класс ошибки, что с `Long` в 2.4), тип пишется в журнал:
+  `telephoto: the request goes out as 3.33x instead of 2.96x (module 3 matches at 2.97x; the
+  request holds java.lang.Float)`.
+- Отказ камеры стоит ровно одной попытки: `telephoto: the camera refused the lifted zoom (…) —
+  the plugin stopped trying`, дальше зум полностью у приложения.
+- `zoom_summary()` в конце записи: `zoom summary: the app asked between 1.00x and 6.02x
+  (14 changes), the periscope (cam 3) matches at 2.97x — the request stayed below that point,
+  so 3× was a crop of the main sensor` (в 3.6 лимит 12 строк съел и плато, и щипок до 6×).
+  Дедупликация строк — по 0,1×, `ZOOM_LOG_MAX` поднят до 26.
+- Убран вызов `getActivePhysicalId` (не публичный API) и наблюдение `zoom: the request asks for …`
+  в шаблоне: оно всегда писало 1.00x. Вместо него — `module readout: an app cannot ask the HAL
+  which sub-camera is streaming …; phys_keys=0 means a stream cannot be pinned to a module either,
+  so the zoom ratio is the only lever`.
+- Строка настроек журнала теперь содержит `telephoto lift off/on` — по ней видно, был ли тумблер
+  включён во время съёмки.
+- `cap_names()` не показывает одну возможность дважды; повтор HAL-списка виден явно:
+  `(+1 repeated by the HAL)` (у Vivo номер 4 встречался два раза).
+- Смоук-тест: коридор подъёма (нижняя граница, уже поднятый запрос, 1×, 4×, пустое значение),
+  фронтальная камера, одна попытка после отказа, `maybe_refresh_reach` (неопознанная камера =
+  не трогаем, обновление раз в `STAB_RECHECK`), три варианта `zoom_summary`, маркировка
+  поднятого запроса, `boxed_float`, 14 хуков, `telephoto lift off/on` в журнале.
+
+
 ## 3.6 — замер настоящего зума: хук на CameraCaptureSession.setRepeatingRequest
 
 Журнал 3.5 дал `zoom: the request asks for 1.00x` один раз и ни разу больше, хотя зум меняли

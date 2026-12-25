@@ -151,7 +151,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.6"
+    assert mod.__version__ == "3.7"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -170,6 +170,7 @@ def main():
         "ois": True,
         "rear_no_60": False,
         "tele_stop": False,
+        "tele_reach": False,  # 3.7: lifting the zoom is off until the user asks for it
         "uw_720p": False,
         "dual_force": False,
         "stab_over_dual": True,
@@ -325,13 +326,10 @@ def main():
     del plugin.camera_shape, plugin.characteristics_of
     plugin.camera_shape, plugin.characteristics_of = shape, chars_of
 
-    # 3.6: the repeating request shows the zoom the app really sends and the module the HAL picks
+    # 3.7: the repeating request shows the zoom the app really sends. 3.6 also asked the HAL which
+    # sub-camera streamed, but getActivePhysicalId is not public API, so that never resolved.
     saved_field = mod.static_field
     mod.static_field = lambda cls_name, name: "zoom-key" if name == "CONTROL_ZOOM_RATIO" else _Any()
-
-    class _CharsActive:
-        def getActivePhysicalId(self, request):  # noqa: N802
-            return "3" if request.get("zoom-key") > 2 else "2"
 
     class _Request:
         ratio = 1.0
@@ -340,30 +338,56 @@ def main():
             return self.ratio
 
     plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
-    plugin.camera_characteristics = lambda: _CharsActive()
-    plugin.zoom_key, plugin.zoom_logged = None, 0
     plugin.journal, plugin.logged_once = [], set()
+    plugin.zoom_key, plugin.zoom_logged = None, 0
+    plugin.zoom_min = plugin.zoom_max = None
     req = _Request()
     plugin.observe_repeating(req)
-    assert any("the session asks for 1.00x" in line and "module 2" in line for line in plugin.journal)
-    plugin.observe_repeating(req)  # same ratio + same module -> no new line
+    assert any("the session asks for 1.00x" in line for line in plugin.journal)
+    assert not any("module" in line for line in plugin.journal)
+    plugin.observe_repeating(req)  # same ratio -> no new line
     assert len([line for line in plugin.journal if "the session asks for" in line]) == 1
-    req.ratio = 3.0
+    req.ratio = 1.04  # the zoom animation moves in hundredths; only real steps get logged
     plugin.observe_repeating(req)
-    assert any("the session asks for 3.00x" in line and "module 3" in line for line in plugin.journal)
+    assert len([line for line in plugin.journal if "the session asks for" in line]) == 1
+    req.ratio = 2.96
+    plugin.observe_repeating(req)
+    assert any("the session asks for 2.96x" in line for line in plugin.journal)
+    assert plugin.zoom_min == 1.0 and plugin.zoom_max == 2.96
+    # the plateau matters more than the ramp: the summary keeps it even after the line cap
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.journal = []
+    plugin.zoom_summary()
+    assert any("between 1.00x and 2.96x" in line and "cam 3" in line
+               and "stayed below that point" in line for line in plugin.journal), plugin.journal
+    assert plugin.zoom_min is None and plugin.zoom_max is None  # counted once
+    plugin.journal = []
+    plugin.zoom_logged, plugin.zoom_min, plugin.zoom_max, plugin.nudge_sets = 3, 1.0, 6.0, 12
+    plugin.zoom_summary()
+    assert any("the plugin lifted 12 requests to 3.33x" in line for line in plugin.journal)
+    plugin.journal = []
+    plugin.zoom_logged, plugin.zoom_min, plugin.zoom_max, plugin.nudge_sets = 1, 1.0, 4.0, 0
+    plugin.zoom_summary()
+    assert any("the request passed that point" in line for line in plugin.journal)
+    # a request the plugin lifted is marked as such
+    plugin.journal = []
+    plugin.zoom_key, plugin.zoom_logged = None, 0
+    req.ratio = 2.97 * (1.0 + mod.TELE_LIFT)
+    plugin.observe_repeating(req)
+    assert any("lifted by the plugin" in line for line in plugin.journal)
     req.ratio = None
     plugin.observe_repeating(req)
     assert any("no ratio (the app crops itself)" in line for line in plugin.journal)
-    # nothing is logged while no round camera is open
+    # nothing is observed while no round camera is open
     plugin.ctx = []
     plugin.active = None
     plugin.zoom_key = None
     plugin.journal = []
+    plugin.zoom_min = plugin.zoom_max = None
     req.ratio = 6.0
     plugin.observe_repeating(req)
-    assert plugin.journal == [] and plugin.zoom_key is None
+    assert plugin.journal == [] and plugin.zoom_key is None and plugin.zoom_max is None
     mod.static_field = saved_field
-    del plugin.camera_characteristics
     plugin.clear_state()
 
     # camera_line now returns the main line plus one line per sub-camera (3.5 cut cam 3 and cam 4
@@ -381,33 +405,111 @@ def main():
     assert round(6.25 * 43.27 / 11.43) == 24      # эквивалент считается так же, как в отчёте
     assert cls.half_fov_tan(0, 1) == 0.0 and cls.sensor_diag(None) == 0.0
 
-    # the zoom the app asks for is visible in the request, deduped and capped
+    # 3.7: the telephoto lift. createCaptureRequest is only a template (3.6 proved the zoom is
+    # written later), so the change happens on the live builder just before it is built.
     plugin.journal, plugin.logged_once = [], set()
-    plugin.zoom_last, plugin.zoom_logged = None, 0
     saved_field = mod.static_field
     mod.static_field = lambda cls_name, name: "zoom-key" if name == "CONTROL_ZOOM_RATIO" else _Any()
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    target = 2.97 * (1.0 + mod.TELE_LIFT)
 
     class _ZoomBuilder:
-        ratio = 3.0
+        ratio = 2.96
+        sets = 0
 
         def get(self, key):
             return self.ratio
 
+        def set(self, key, value):
+            assert key == "zoom-key"
+            _ZoomBuilder.sets += 1
+            self.ratio = value
+
     zb = _ZoomBuilder()
-    plugin.observe_zoom(zb)
-    assert any("the request asks for 3.00x" in line for line in plugin.journal)
-    zb.ratio = 3.01
-    plugin.observe_zoom(zb)
-    assert len([line for line in plugin.journal if "the request asks for" in line]) == 1
+    # тумблер и камеру nudge_zoom перечитывает сам раз в полсекунды — в тесте фиксируем время,
+    # чтобы состояние задавалось руками
+    plugin.reach_on, plugin.reach_off, plugin.reach_front, plugin.nudge_sets = False, False, False, 0
+    plugin.reach_check_at = mod.now()
+    plugin.nudge_zoom(zb)
+    assert _ZoomBuilder.sets == 0 and zb.ratio == 2.96  # the switch is off: the app is not touched
+    plugin.reach_on = True
+    plugin.nudge_zoom(zb)
+    assert abs(zb.ratio - target) < 0.01 and plugin.nudge_sets == 1
+    assert any("instead of 2.96x" in line and "3.33x" in line for line in plugin.journal), plugin.journal
+    zb.ratio = target
+    plugin.nudge_zoom(zb)   # already lifted: no second write, no second line
+    assert plugin.nudge_sets == 1 and len([line for line in plugin.journal if "goes out as" in line]) == 1
     zb.ratio = 1.0
-    plugin.observe_zoom(zb)
-    assert any("the request asks for 1.00x" in line for line in plugin.journal)
+    plugin.nudge_zoom(zb)   # the 1x button has to stay on the main sensor
+    assert zb.ratio == 1.0 and plugin.nudge_sets == 1
+    zb.ratio = 4.0
+    plugin.nudge_zoom(zb)   # already past the switch point: leave it alone
+    assert zb.ratio == 4.0 and plugin.nudge_sets == 1
     zb.ratio = None
-    plugin.observe_zoom(zb)
-    assert any("leaves CONTROL_ZOOM_RATIO unset" in line for line in plugin.journal)
+    plugin.nudge_zoom(zb)   # nothing to compare against: untouched
+    assert plugin.nudge_sets == 1
+    # the front camera has no telephoto: lifting there would only punch the face closer
+    plugin.reach_front = True
+    zb.ratio = 2.96
+    plugin.nudge_zoom(zb)
+    assert zb.ratio == 2.96 and plugin.nudge_sets == 1
+    plugin.reach_front = False
+    # a camera that refuses the write is not hammered: one attempt, then stop
+    class _Reject2(_ZoomBuilder):
+        def set(self, key, value):
+            raise ClassCastException("the request holds something else")
+
+    plugin.journal = []
+    plugin.reach_off = False
+    plugin.nudge_zoom(_Reject2())
+    assert plugin.reach_off is True
+    sets_before = _ZoomBuilder.sets
+    plugin.nudge_zoom(zb)
+    assert plugin.nudge_sets == 1 and _ZoomBuilder.sets == sets_before
+    assert any("stopped trying" in line for line in plugin.journal)
     mod.static_field = saved_field
     plugin.journal, plugin.logged_once = [], set()
-    plugin.zoom_last, plugin.zoom_logged = None, 0
+    plugin.clear_state()
+
+    # the camera identity: unknown session means "do not lift", and only a rear session lifts
+    plugin.journal, plugin.logged_once = [], set()
+    plugin.settings["tele_reach"] = True
+    plugin.reach_on, plugin.reach_front, plugin.reach_check_at = None, True, 0.0
+    plugin.session = lambda: None
+    plugin.maybe_refresh_reach()
+    assert plugin.reach_front is True and plugin.reach_check_at  # не уверены — не трогаем
+    plugin.reach_check_at = 0.0
+    plugin.session = lambda: _Any()
+    mod.is_front = lambda session: False
+    plugin.maybe_refresh_reach()
+    assert plugin.reach_front is False and plugin.reach_on is True
+    plugin.reach_check_at = mod.now()          # следующая проверка — только через полсекунды
+    mod.is_front = lambda session: True
+    plugin.maybe_refresh_reach()
+    assert plugin.reach_front is False
+    mod.is_front = lambda session: False
+    plugin.clear_state()
+
+    # the switch is re-read on the hot path and announced once it takes effect
+    plugin.journal, plugin.logged_once = [], set()
+    plugin.reach_on = None
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.settings = {}
+    plugin.refresh_reach()
+    assert plugin.reach_on is False and plugin.journal == []
+    plugin.settings["tele_reach"] = True
+    plugin.refresh_reach()
+    assert plugin.reach_on is True
+    assert any("lifts the zoom request to 3.33x" in line for line in plugin.journal)
+    plugin.journal = []
+    plugin.reach_on = None
+    plugin.tele_ratio = 0.0
+    plugin.refresh_reach()
+    assert any("no telephoto module" in line for line in plugin.journal)
+    plugin.journal = []
+    plugin.refresh_reach()
+    assert plugin.journal == []  # the same state is not repeated every half second
+    plugin.clear_state()
 
     # the request builder is only touched while a round camera is being opened or is open
     plugin.clear_state()
@@ -505,6 +607,14 @@ def main():
     mod.is_front, plugin.session, plugin.camera_characteristics, plugin.request_stab_plan = orig
     plugin.clear_state()
 
+    # 3.7: a capability the HAL repeats is shown once, but the repeat stays visible
+    saved_caps = mod._caps[0]
+    mod._caps[0] = {"BACKWARD_COMPATIBLE": 0, "YUV_REPROCESSING": 4, "RAW": 6}
+    assert mod.cap_names([0, 4, 4, 6]) == "backward_compatible,yuv_reprocessing,raw (+1 repeated by the HAL)"
+    assert mod.cap_names([0, 6]) == "backward_compatible,raw"
+    assert mod.cap_names([]) == "-"
+    mod._caps[0] = saved_caps
+
     # journal keeps its shape and is capped
     plugin.clear_state()
     for i in range(mod.JOURNAL_LINES + 20):
@@ -535,6 +645,8 @@ def main():
     assert ("android.hardware.camera2.CameraDevice", "createCaptureRequest", 1) in registered
     # 3.6: the repeating request is where the app's real zoom lives
     assert ("android.hardware.camera2.CameraCaptureSession", "setRepeatingRequest", 3) in registered
+    # 3.7: the live builder is the only place a zoom request can still be edited
+    assert ("android.hardware.camera2.CaptureRequest$Builder", "build", 0) in registered
     assert "android.hardware.camera2.impl.CameraCaptureSessionImpl" \
         in mod.IMPL_CLASSES[mod.CAPTURE_SESSION]
     # the abstract class only declares the method; the hook has to reach CameraDeviceImpl
@@ -542,6 +654,11 @@ def main():
     assert not hasattr(mod, "CaptureKeyHook")
     assert not hasattr(plugin, "inject_capture_keys")
     assert hasattr(plugin, "apply_request_stabilization") and hasattr(plugin, "stab_summary")
+    assert hasattr(plugin, "nudge_zoom") and hasattr(plugin, "zoom_summary")
+    assert hasattr(plugin, "maybe_refresh_reach") and hasattr(mod, "boxed_float")
+    # 3.5/3.6 leftovers: the template read-out always said 1.00x, and the module call is not
+    # public API — both are gone
+    assert not hasattr(plugin, "observe_zoom")
     # 3.2/3.3: the hot path must not ask Java per frame, and the camera report has to name
     # the sub-cameras (physical=none vs error) plus what the HAL is capable of
     src = open(PLUGIN, encoding="utf-8").read()
@@ -550,14 +667,25 @@ def main():
                "getOutputSizes", "getOutputMinFrameDuration", "cap_values", "cap_names",
                "REQUEST_AVAILABLE_CAPABILITIES_", "LOGICAL_MULTI_CAMERA", "zoom verdict:",
                "value.iterator()", "value.toArray()",
-               "logical=", "streams=", "physical=", "camera ids: "]
+               "logical=", "streams=", "physical=", "camera ids: ",
+               "def nudge_zoom", "def zoom_summary", "def refresh_reach",
+               "CaptureRequest$Builder", "TELE_LIFT", "TELE_BAND", "tele_reach",
+               "module readout", "lifted by the plugin", "def physical_lines",
+               "def boxed_float", "java.lang.Float", "def maybe_refresh_reach"]
     for needle in needles:
         assert needle in src, needle
     assert plugin.absent == ()
-    assert any("version 3.6" in line for line in plugin.journal)
+    assert any("version 3.7" in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
+    # 3.7: журнал обязан показывать, был ли тумблер телевика включён во время съёмки
+    assert any("telephoto lift off" in line for line in plugin.journal)
+    plugin.settings["tele_reach"] = True
+    plugin.journal = []
+    plugin.on_plugin_load()
+    assert any("telephoto lift on" in line for line in plugin.journal)
+    plugin.settings["tele_reach"] = False
     assert any("camera type:" in line for line in plugin.journal)
     assert any("app stabilization setting:" in line for line in plugin.journal)
     assert any("cameras:" in line or "camera " in line for line in plugin.journal)
