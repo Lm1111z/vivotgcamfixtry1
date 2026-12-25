@@ -1,4 +1,4 @@
-# Round Cam Fix (Vivo) 3.7 — камера кружков для Vivo X300
+# Round Cam Fix (Vivo) 3.8 — камера кружков для Vivo X300
 
 Плагин для **AyuGram / exteraGram** (движок плагинов, клиент ≥ 13.1.1), который правит съёмку
 кружков в режиме **Camera X**. Это исправленная версия плагина **Round Cam Fix (Pixel) 1.2**
@@ -23,6 +23,43 @@
    60 FPS на фронталке выключены.
 
 ---
+
+## Что нового в 3.8 (после 3.7)
+
+**3.7 роняла приложение в безопасный режим. Это моя ошибка, и она была предсказуема:** в 2.x уже
+был нативный краш от хука на `CaptureRequest$Builder.set`, а в 3.7 я поставил хук на `build()`
+того же класса. Журнал показывал `hooks 14 of 14` и обрывался сразу после загрузки — то есть
+умирал сам перехват, а не подъём зума (тумблер был выключен: `telephoto lift off`).
+
+- **Хук на `android.hardware.camera2.CaptureRequest$Builder` запрещён и удалён.** Правило
+  записано в исходник рядом с константами: этот framework-класс в exteraGram хуковать нельзя.
+- **Подъём зума переехал на методы самого приложения** — `CameraLensSwitcher.setZoom(float)` и
+  `CameraXSession.setZoomRatio(float)`. Через первый проходят и кнопки `0,7 / 1 / 3`, и щипок, и
+  для любого бэкенда камеры; вызываются они только на изменение зума и на рампу, а не на каждый
+  кадр. Тумблер, коридор (`2,38×…3,33×`) и поведение те же; `0,7×`, `1×` и фронталка не
+  трогались и не трогаются.
+- **Плагин научился узнавать модуль, который стримит, — из кэша самого приложения.** В исходниках
+  exteraGram есть `CameraActiveLens`: приложение читает `CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`
+  и складывает в статический `ConcurrentHashMap`, откуда плагин берёт значение без всякого хука.
+  Строка журнала теперь либо `→ the HAL streams module 3`, либо `→ no lens readout: the app never
+  got an active physical id`. Второе означает важную вещь: **слепой не только плагин, слеп и
+  родной переключатель линз** — он ставит свой capture-callback через `Camera2Interop$Extender`,
+  которого в сборке 13.1.1 нет (мы это нашли ещё в 2.x), поэтому `activeLensIndex()` возвращает
+  −1, `isExpectedLens()` всегда «да», и «пинки» HAL не случаются. Подъём зума — как раз обход
+  этой слепоты.
+- Новые строки журнала: `zoom: the app asks for 2.96x (slider)` (реальное значение слайдера,
+  дедупликация по 0,1×) и `zoom: the camera is told 3.33x (lifted by the plugin) → …` (что ушло
+  в `CameraCaptureSession`); в `zoom summary` добавилось `the camera was told …`.
+- Хуков стало 15 (было 14 в 3.7, 13 в 3.6). Все они теперь либо на классах приложения, либо на
+  проверенных framework-реализациях (`CameraDeviceImpl`, `CameraCaptureSessionImpl`).
+
+### Если приложение ушло в безопасный режим (после 3.7)
+
+1. В диалоге безопасного режима выберите обычный запуск (не «безопасный»).
+2. Если exteraGram сама отключила плагин: Настройки → Плагины → Round Cam Fix (Vivo) → включить.
+3. Сначала **обновите** плагин до 3.8 (Настройки → Плагины → обновить / переустановить по URL
+  `https://github.com/Lm1111z/vivotgcamfixtry1`), и только потом включайте.
+4. 3.8 не трогает `CaptureRequest$Builder` вообще, так что повторения краша быть не должно.
 
 ## Что нового в 3.7 (после 3.6)
 
@@ -353,7 +390,11 @@ captureRequestBuilder.set(CONTROL_VIDEO_STABILIZATION_MODE, OFF);   // элек�
 - **3.6** — хук на `setRepeatingRequest`: видно настоящий запрос зума (модуль HAL, напротив,
   нечитаем — этого метода нет в публичном API);
 - **3.7** — измерено: по кнопке 3× уходит 2,96× при пороге перископа 2,97×; добавлен тумблер
-  «Телевик в упор», поднимающий запрос до 3,33×, и `zoom summary`;
+  «Телевик в упор», поднимающий запрос до 3,33×, и `zoom summary`; **вызов краша в безопасный
+  режим из-за хука на `CaptureRequest$Builder`**;
+- **3.8** — подъём зума перенесён на методы приложения (`CameraLensSwitcher.setZoom`,
+  `CameraXSession.setZoomRatio`), хук на framework-класс удалён, чтение активного модуля —
+  через кэш приложения `CameraActiveLens`;
 - **4.0** — телевик. Механизм выбран и проверяется в 3.7: поднять `CONTROL_ZOOM_RATIO` за
   оптическое отношение перископа, чтобы HAL сам переключился на cam 3. Прямой путь
   `OutputConfiguration.setPhysicalCameraId()` закрыт: `phys_keys=0`, и по правилам AOSP
@@ -517,7 +558,7 @@ the rear camera`), но Vivo её молча игнорирует — карти
    https://github.com/Lm1111z/vivotgcamfixtry1
    ```
 
-4. Установите **Round Cam Fix (Vivo) 3.7** и включите его.
+4. Установите **Round Cam Fix (Vivo) 3.8** и включите его.
 5. Проверьте: Настройки → **Чаты → Камера → Тип камеры: Camera X**.
 
 В самом плагине всё уже настроено под Vivo — трогать тумблеры не нужно.
@@ -554,15 +595,18 @@ the rear camera`), но Vivo её молча игнорирует — карти
 Откройте настройки плагина → **«Скопировать журнал камеры»** (если экран настроек
 не открывается — боковое меню приложения → **«Round Cam Fix: журнал и камеры»**) и посмотрите строки:
 
-- `hooks 14 of 14` — все перехватчики встали (если меньше — там же написано, почему);
+- `hooks 15 of 15` — все перехватчики встали (если меньше — там же написано, почему);
 - `stabilization: optical stabilization on written as java.lang.Integer, the request holds int` —
   ключ попал в запрос камеры;
 - `stabilization: optical stabilization on, electronic off (same as the app's Camera2 path)` —
   стабилизация включена, **это главная строка**;
 - `stabilization: keys in capture request #1` (и #2, #3 — если CameraX пересобрал запрос) — ключи
   ушли в сессию;
-- `zoom: the session asks for 2.96x` — что приложение реально отправляет в камеру (в 3.6 рядом
-  был неразрешимый `→ the HAL answers with module ?` — этого метода в публичном API нет);
+- `zoom: the app asks for 2.96x (slider)` — значение зума, которое слайдер даёт переключателю
+  линз, и `zoom: the camera is told 3.33x (lifted by the plugin) → the HAL streams module 3` —
+  что ушло в `CameraCaptureSession` и каким модулем телефон отвечает (модуль берётся из кэша
+  приложения `CameraActiveLens`; если вместо этого `no lens readout` — приложение не смогло
+  поставить свой capture-callback, и это и есть причина, по которой оно не переключает линзу);
 - `zoom summary: the app asked between 1.00x and 6.02x (14 changes), the periscope (cam 3)
   matches at 2.97x — the request stayed below that point, so 3× was a crop of the main sensor` —
   итог за одну запись, в нём же видно, сколько запросов поднял плагин;
