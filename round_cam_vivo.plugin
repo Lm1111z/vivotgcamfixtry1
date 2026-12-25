@@ -6,7 +6,8 @@ __description__ = (
     "стабилизация включена, электронная выключена (проверено на Vivo X300, V2509A, Android 17: "
     "кадр перестал дрожать). Кроме этого: бесшовное переключение камер больше не выключает "
     "стабилизацию, кнопки зума остаются родными (телевик на своём месте), не открывшаяся камера "
-    "перезапускается сама, запись не замирает раз в 10 секунд. Это правка плагина Round Cam Fix "
+    "перезапускается сама, запись не замирает раз в 10 секунд. Кнопка 3× на Vivo X300 и есть "
+    "перископ (70 мм) — отдельного модуля 6× в этом телефоне нет. Это правка плагина Round Cam Fix "
     "(Pixel) 1.2 для Vivo X300. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
     "Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и "
     "сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и "
@@ -23,7 +24,7 @@ __description__ = (
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.0"
+__version__ = "3.1"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -706,7 +707,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.logged_once = set()
         self.stab_written = False # вывод про стабилизацию уже был в журнале
         self.stab_fail = False    # камера отказала принимать ключи — больше не пробуем
-        self.stab_sets = 0        # сколько раз ключи записались за это открытие камеры
+        self.stab_sets = 0        # сколько захват-запросов получили ключи за это открытие камеры
         self.selector = None      # камера, для которой собирается превью
         self.selector_at = 0.0
         self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
@@ -1282,7 +1283,6 @@ class RoundCamVivoPlugin(BasePlugin):
                 self.log_once(f"device-fail-{label}", f"stabilization: the camera refused {label} "
                                                       f"({one_line(e, 100)})")
                 break
-            self.stab_sets += 1
             try:
                 got = builder.get(key)
                 holds = java_type_name(got) if got is not None else "nothing"
@@ -1292,6 +1292,10 @@ class RoundCamVivoPlugin(BasePlugin):
                           f"stabilization: {label} written as {java_type_name(obj)}, the request holds {holds}")
             written.append(label)
         if len(written) == len(plan):
+            # stab_sets — сколько запросов камеры получили ключи: по нему видно, зовёт ли
+            # CameraX createCaptureRequest снова (bind_end вызывается раньше, поэтому там счётчик мёртвый)
+            self.stab_sets += 1
+            self.log_msg(f"stabilization: keys in capture request #{self.stab_sets}")
             if not self.stab_written:
                 self.stab_written = True
                 self.log_msg("stabilization: " + text)
@@ -1358,9 +1362,6 @@ class RoundCamVivoPlugin(BasePlugin):
                          f"{get_field(session, 'recordingFrameRate')} fps"
                          + (f", {applied}" if applied else "")
                          + ("" if get_field(session, "camera") is not None else ", CAMERA IS NOT BOUND"))
-            if self.stab_sets:
-                self.log_msg(f"stabilization: the keys went into {self.stab_sets} capture request"
-                             + ("" if self.stab_sets == 1 else "s"))
         except Exception as e:
             self.log_msg(f"opening the camera: {e}")
 
@@ -1405,6 +1406,19 @@ class RoundCamVivoPlugin(BasePlugin):
         self.log_msg("recording at 60 fps: it started on the front camera (30 fps), the rear one will run at 60")
         return 60
 
+    @staticmethod
+    def lens_name(ratio) -> str:
+        """Какая линза стоит за зум-стопом Vivo X300: 0,65× — ширик 15 мм, 1× — 200 МП 23 мм,
+        3× — перископ 70 мм. Отдельного модуля 6× на X300 нет: в родной камере это кроп
+        с перископа (140 мм эквивалент), а не четвёртая линза."""
+        if ratio < 0.85:
+            return "ultrawide"
+        if ratio <= 1.6:
+            return "main"
+        if ratio <= 5.0:
+            return "telephoto"
+        return "telephoto crop"
+
     def lens_stops(self, ratios, cam_id=None, max_zoom=None):
         """Зум-стопы, по которым приложение ставит кнопки модулей (ширик/основная/телевик).
 
@@ -1432,7 +1446,9 @@ class RoundCamVivoPlugin(BasePlugin):
                         pass
                 where += ")"
             self.log_once(f"stops-native-{cam_id}",
-                          f"zoom stops{where}: " + ", ".join(f"{v:g}×" for v in vals))
+                          f"zoom stops{where}: " + ", ".join(f"{v:g}× ({self.lens_name(v)})" for v in vals)
+                          + (" — the periscope is here, the app just has no fourth stop"
+                             if any(1.6 < v <= 5.0 for v in vals) else ""))
         if not vals or not self.get_setting("tele_stop", False):
             return None
         out = [float(int(v) + 1) if v > 1.5 and v - int(v) > 0.05 else v for v in vals]
