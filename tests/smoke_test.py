@@ -147,7 +147,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "2.1"
+    assert mod.__version__ == "2.2"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -217,6 +217,21 @@ def main():
     assert plugin.lens_stops([1.0, 4.29], "0") == [1.0, 5.0]
     plugin.settings = {}
 
+    # with the rear forced to 30 fps the encoder must not be pushed to 60 (double frames in the file)
+    class _View:
+        useCamera2 = False
+        cameraXSession = _Any()
+    orig_field, orig_dual, orig_jnum = mod.get_field, mod.is_dual, mod.jnum
+    mod.get_field = lambda obj, name: getattr(obj, name)
+    mod.is_dual = lambda session: False
+    mod.jnum = lambda v: 30
+    plugin.settings = {"rear_no_60": True}
+    plugin.config_call = lambda name: True
+    assert plugin.encoder_fps(_View()) is None
+    assert any("recording at 30 fps" in line for line in plugin.journal)
+    mod.get_field, mod.is_dual, mod.jnum = orig_field, orig_dual, orig_jnum
+    plugin.settings = {}
+
     # journal keeps its shape and is capped
     plugin.clear_state()
     for i in range(mod.JOURNAL_LINES + 20):
@@ -247,7 +262,7 @@ def main():
     assert not hasattr(mod, "CaptureKeyHook")
     assert not hasattr(plugin, "inject_capture_keys")
     assert plugin.absent == ()
-    assert any("version 2.1" in line for line in plugin.journal)
+    assert any("version 2.2" in line for line in plugin.journal)
     assert any("stabilization forced (CameraX native" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)

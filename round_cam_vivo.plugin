@@ -19,7 +19,7 @@ __description__ = (
     "open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "2.1"
+__version__ = "2.2"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -1226,6 +1226,10 @@ class RoundCamVivoPlugin(BasePlugin):
         if s is None or is_dual(s) or not jbool(self.config_call("getExtendedFramesPerSecond")):
             return None
         if jnum(get_field(s, "recordingFrameRate")) >= 60:
+            return None
+        if self.get_setting("rear_no_60", False):
+            # тыл тоже в 30 — поднимать частоту энкодера некуда, иначе в файл пойдут двойные кадры
+            self.log_msg("recording at 30 fps: the rear camera runs at 30 as well (stabilization setting)")
             return None
         self.log_msg("recording at 60 fps: it started on the front camera (30 fps), the rear one will run at 60")
         return 60
