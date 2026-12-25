@@ -171,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.13"
+    assert mod.__version__ == "3.14"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -198,6 +198,10 @@ def main():
         # reach the settings screen; without it 4.0 cannot be answered at all. The safety net is
         # the probe_live marker, not the default (see the unfinished-run test below).
         "result_probe": True,
+        # 3.14: включён. Единственный рычаг, оставшийся после того, как журнал закрыл крат:
+        # размер потока, который умеет только перископ. После TELE_STREAM_TRIES отказов выключается
+        # сам — тумблер с телефона никто не просит искать.
+        "tele_stream": True,
         "uw_720p": False,
         "dual_force": False,
         "stab_over_dual": True,
@@ -590,7 +594,8 @@ def main():
 
     plugin.probe_key_names(_Tags([_Tag(mod.META_ACTIVE_ID), _Tag(mod.META_ZOOM_RATIO),
                                   _Tag("android.noise.frame")]))
-    line = plugin.journal[-1]
+    # 3.14: за «of interest» идёт вторая строка — про приватные теги HAL, поэтому берём нужную
+    line = [x for x in plugin.journal if "carries 3 tags" in x][-1]
     assert "the first result carries 3 tags" in line and "activePhysicalId" in line, line
     assert "zoomRatio" in line, line
     # 3.13: фронталка не логическая, её список ничего не доказывает — теги тыла перечисляются
@@ -1246,7 +1251,11 @@ def main():
                "stream, and this is where it takes over", "the request says",
                "def size_lever_note", "size lever:", "offering", "is offered by every module",
                "the first result naming module",
-               "the zoom is not readable from the result",
+               "the zoom is not readable from the result", "def probe_vendor_keys",
+               "def tele_preview_size", "outside the android namespace", "preview rebuild:",
+               "the size lever is closed", "the preview was bound at", "tele_stream",
+               "no size that only the periscope can serve survived",
+               "left out of the map above", "answered by the lens map line",
                "no capture result reached the plugin", "cropped to", "readable from the request",
                "def observe_zoom", "def maybe_refresh_reach",
                "def zoom_gate", "def lifted_zoom", "def arm_lens_probe", "def zoom_summary",
@@ -1289,7 +1298,10 @@ def main():
     mod.static_field = saved_field
     plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.13" in line for line in plugin.journal)
+    assert any("version 3.14" in line for line in plugin.journal)
+    # 3.14: состояние рычага размера обязано быть видно в журнале — иначе «не сработало» и
+    # «не включено» неотличимы
+    assert any("periscope size lever on" in line for line in plugin.journal), plugin.journal
     # 3.9: the report names the installed app version — that is what 3.8 misread as R8 renaming
     assert any("app version unknown" in line or "app " in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
@@ -1410,7 +1422,11 @@ def main():
 
     classes = {
         "androidx.camera.core.CameraSelector$Builder": ["setPhysicalCameraId", "setLensFacing"],
-        "androidx.camera.core.resolutionselector.ResolutionSelector$Builder": ["setTargetSize"],
+        "androidx.camera.core.resolutionselector.ResolutionSelector$Builder":
+            ["setResolutionStrategy", "setAspectRatioStrategy"],
+        "androidx.camera.core.resolutionselector.ResolutionStrategy$Builder":
+            ["addSupportedSize", "setFallbackStrategy"],
+        "androidx.camera.core.Preview$Builder": ["setResolutionSelector", "setSurfaceProvider"],
         "android.hardware.camera2.params.OutputConfiguration": ["setPhysicalCameraId"],
         "android.hardware.camera2.CaptureRequest$Builder": ["setPhysicalCameraId", "getCameraId"],
     }
@@ -1418,7 +1434,9 @@ def main():
     mod.java_class = lambda name: _Cls(classes[name]) if name in classes else None
     line = plugin.probe_physical_support()
     assert "CameraSelector.Builder: setPhysicalCameraId" in line, line
-    assert "ResolutionSelector.Builder: no physical-camera method" in line, line
+    assert "ResolutionSelector.Builder: setAspectRatioStrategy, setResolutionStrategy" in line, line
+    assert "ResolutionStrategy.Builder: addSupportedSize" in line, line
+    assert "Preview.Builder: setResolutionSelector" in line, line
     assert "CaptureRequest.Builder: setPhysicalCameraId" in line, line
 
     class _Boom:
@@ -1436,6 +1454,209 @@ def main():
     mod.java_class = _raise_absent
     assert "class absent" in plugin.probe_physical_support()
     mod.java_class = saved_class
+    plugin.clear_state()
+
+    # 3.14: размер потока как последний рычаг. Плагин имеет право ставить в список приложения
+    # только тот размер, который там уже есть, и только когда приложение уже в коридоре телевика.
+    class _Size:
+        def __init__(self, w, h):
+            self.w, self.h = w, h
+
+        def getWidth(self):
+            return self.w
+
+        def getHeight(self):
+            return self.h
+
+    class _Sizes:
+        def __init__(self, items):
+            self.items = items
+
+        def toArray(self):
+            return list(self.items)
+
+    class _JList:
+        """java.util.ArrayList на питоне: remove + add(index, value) — тот же манёвр, что в коде."""
+
+        def __init__(self, src):
+            self.items = list(src.toArray())
+
+        def remove(self, item):
+            self.items.remove(item)
+
+        def add(self, index, item):
+            self.items.insert(index, item)
+
+    orig_ni, orig_jint, orig_front, orig_dual = (
+        mod.new_instance, mod.jint, mod.is_front, mod.is_dual)
+    mod.new_instance = lambda name, *a: _JList(*a)
+    mod.jint = lambda v: int(v)
+    mod.is_front = lambda session: False
+    mod.is_dual = lambda session: False
+
+    plugin.clear_state()
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.tele_pid, plugin.tele_ratio, plugin.tele_cam = "3", 2.97, "0"
+    plugin.phys_sizes = {"2": {(4080, 3072), (1792, 1008), (4096, 3072)},
+                         "3": {(4096, 3072), (4096, 2304), (1792, 1008)},
+                         "4": {(4080, 3060), (1792, 1008)}}
+    plugin.cam_sizes = {"0": {(4096, 3072), (4080, 3072), (1792, 1008)}}
+
+    # 1.00× — список не трогаем вообще: иначе кружок на 1× стал бы кадром с 70 мм
+    big = _Size(4080, 3072)
+    ask = _Size(1792, 1008)
+    plugin.zoom_last_ask = 1.0
+    plugin.journal = []
+    assert plugin.tele_preview_size(_Sizes([big, ask])) is None
+    assert plugin.journal == [] and plugin.size_tries == 0
+
+    # 3.00× — самый большой перископный размер из списка уходит на первое место
+    small = _Size(4096, 2304)
+    plugin.zoom_last_ask = 3.0
+    plugin.journal = []
+    res = plugin.tele_preview_size(_Sizes([ask, small, big]))
+    assert res is not None and res.items[0] is small, res.items if res else None
+    assert any("the plugin moves 4096x2304 to the front" in line for line in plugin.journal), \
+        plugin.journal
+    assert plugin.size_pending == (4096, 2304) and plugin.size_tries == 1
+    assert "frame 4096x2304" in plugin.ctx[-1]["applied"]
+
+    # фронталка — никогда
+    mod.is_front = lambda session: True
+    assert plugin.tele_preview_size(_Sizes([ask, small])) is None
+    mod.is_front = lambda session: False
+
+    # приложение отфильтровало перископные размеры само: это ответ, а не молчание
+    plugin.journal = []
+    plugin.logged_once.add("tele-size-none")
+    plugin.logged_once.clear()
+    assert plugin.tele_preview_size(_Sizes([ask, big])) is None
+    assert any("no size that only the periscope can serve survived" in line
+               for line in plugin.journal), plugin.journal
+
+    # отказ засчитывается в lens map и закрывает рычаг после TELE_STREAM_TRIES сессий
+    plugin.clear_state()
+    plugin.probe_ref = "ref"
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.size_pending = (4096, 2304)
+    plugin.lens_range = {"2": (1.0, 10.0)}
+    plugin.journal = []
+    plugin.lens_map_summary()
+    assert any("the preview was bound at 4096x2304 and the HAL still answered module 2 (1 of 3"
+               in line for line in plugin.journal), plugin.journal
+    for _ in range(2):
+        plugin.lens_range = {"2": (1.0, 10.0)}
+        plugin.size_pending = (4096, 2304)
+        plugin.lens_map_summary()
+    assert plugin.size_closed is True and plugin.settings.get("tele_stream") is False
+    assert any("the size lever is closed" in line for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.zoom_last_ask = 3.0
+    assert plugin.tele_preview_size(_Sizes([ask, small])) is None
+    assert plugin.journal == []          # закрытый рычаг молчит
+
+    # успех тоже виден: перископ назвал себя — отказа нет, счётчик стоит
+    plugin.clear_state()
+    plugin.probe_ref = "ref"
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.size_pending = (4096, 2304)
+    plugin.lens_range = {"2": (1.0, 2.9), "3": (2.95, 10.0)}
+    plugin.journal = []
+    plugin.lens_map_summary()
+    assert plugin.size_fails == 0 and plugin.size_closed is False
+    assert any("the periscope (module 3) does stream" in line for line in plugin.journal), \
+        plugin.journal
+
+    # «none» из фронталки больше не считается модулем в карте
+    plugin.clear_state()
+    plugin.probe_ref = "ref"
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.lens_range = {"2": (0.71, 10.0), "4": (0.67, 1.0), "none": (1.0, 1.0)}
+    plugin.journal = []
+    plugin.lens_map_summary()
+    assert any("left out of the map above" in line for line in plugin.journal), plugin.journal
+    assert not any("module none:" in line for line in plugin.journal), plugin.journal
+    assert any("although the camera was told up to" in line for line in plugin.journal), \
+        plugin.journal
+
+    # buildPreview: по этим строкам видно, в какой момент вообще можно просить размер
+    plugin.clear_state()
+    plugin.zoom_last_ask = None
+    plugin.journal = []
+    plugin.remember_selector(_Any())
+    plugin.zoom_last_ask = 3.4
+    plugin.remember_selector(_Any())
+    assert any("#1" in line and "while the zoom was at an unknown value" in line
+               for line in plugin.journal), plugin.journal
+    assert any("#2" in line and "while the zoom was at 3.40x" in line
+               for line in plugin.journal), plugin.journal
+    plugin.remember_selector(_Any())
+    plugin.remember_selector(_Any())
+    assert len([line for line in plugin.journal if "preview rebuild" in line]) == 3
+
+    # вендорные ключи HAL: там, где производитель прячет переключатель линз
+    class _VTag:
+        def __init__(self, name):
+            self.name = name
+
+        def getName(self):
+            return self.name
+
+    class _VChars:
+        def __init__(self, request, result, static):
+            self.d = {"getAvailableCaptureRequestKeys": request,
+                      "getAvailableCaptureResultKeys": result, "getKeys": static}
+
+        def __getattr__(self, name):
+            return lambda: self.d[name]
+
+    plugin.chars_cache = {}
+    chars = _VChars([_VTag("android.control.zoomRatio"), _VTag("android.noise.frame"),
+                     _VTag("com.vivo.camera3.requests.lensMode"),
+                     _VTag("com.vivo.camera3.requests.multiCamMain"),
+                     _VTag("com.vivo.camera3.requests.aieffect"),
+                     _VTag("com.vivo.camera3.requests.bokeh"),
+                     _VTag("com.vivo.camera3.requests.facebeauty"),
+                     _VTag("com.vivo.camera3.requests.hdr")],
+                    [_VTag("android.control.zoomRatio")],
+                    [_VTag("android.lens.info"), _VTag("com.vivo.camera3.capabilities.zoomSwitch")])
+    line = plugin.probe_vendor_keys(chars, "0")
+    assert "request: 8 keys, private: com.vivo.camera3.requests.aieffect, " \
+           "com.vivo.camera3.requests.bokeh" in line, line
+    assert "(+1 more)" in line, line
+    assert "result: 1 keys, none outside android.*" in line, line
+    assert "static: 2 keys, private: com.vivo.camera3.capabilities.zoomSwitch" in line, line
+    empty = _VChars([_VTag("android.control.zoomRatio")], [], [])
+    # все три списка состоят из android.* — значит приватных ключей у HAL для приложений нет
+    assert plugin.probe_vendor_keys(empty, "0").count("none outside android.*") == 3
+
+    # теги результата: приватные имена печатаются и там же, где «of interest»
+    plugin.clear_state()
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+
+    class _Tags2:
+        def __init__(self, tags):
+            self.tags = tags
+
+        def getKeys(self):
+            return self.tags
+
+        def get(self, key):
+            return None
+
+    plugin.journal = []
+    plugin.probe_key_names(_Tags2([_Tag(mod.META_ACTIVE_ID), _Tag("android.control.zoomRatio"),
+                                   _Tag("com.vivo.camera3.results.activeModule"),
+                                   _Tag("com.vivo.camera3.results.lensState")]), "rear test")
+    assert any("2 of them are outside the android namespace" in line
+               and "com.vivo.camera3.results.activeModule" in line
+               for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.probe_key_names(_Tags2([_Tag("android.control.zoomRatio")]), "clean test")
+    assert any("not a single tag outside android.*" in line for line in plugin.journal), \
+        plugin.journal
+
+    mod.new_instance, mod.jint, mod.is_front, mod.is_dual = orig_ni, orig_jint, orig_front, orig_dual
     plugin.clear_state()
 
     assert isinstance(plugin.camera_report(), str)
