@@ -147,7 +147,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "1.9"
+    assert mod.__version__ == "2.0"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -215,6 +215,14 @@ def main():
     assert plugin.journal == []  # the switch turns the request path off
     plugin.settings = {}
     plugin.clear_state()
+    # the request window stays open while the round camera is open (requests are built later),
+    # but the number of writes per camera open is capped
+    assert mod.REQUEST_KEY_TRIES == 6
+    plugin.key_tries = mod.REQUEST_KEY_TRIES
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.inject_capture_keys(FakeParam(1, 2))
+    assert any("is the limit" in line for line in plugin.journal)
+    plugin.clear_state()
 
     # watchdog / sweep paths with no camera open
     assert plugin.defer_sweep() is False
@@ -257,7 +265,7 @@ def main():
     assert ("android.hardware.camera2.CaptureRequest$Builder", "set", 2) in registered
     assert mod.CAPTURE_BUILDER == "android.hardware.camera2.CaptureRequest$Builder"
     assert plugin.absent == ()
-    assert any("version 1.9" in line for line in plugin.journal)
+    assert any("version 2.0" in line for line in plugin.journal)
     assert any("stabilization forced (CameraX native" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
@@ -273,6 +281,14 @@ def main():
 
     # with no camera identified nothing is written to the frame config
     plugin.settings = {}
+    plugin.clear_state()
+    # the request window stays open while the round camera is open (requests are built later),
+    # but the number of writes per camera open is capped
+    assert mod.REQUEST_KEY_TRIES == 6
+    plugin.key_tries = mod.REQUEST_KEY_TRIES
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.inject_capture_keys(FakeParam(1, 2))
+    assert any("is the limit" in line for line in plugin.journal)
     plugin.clear_state()
     plugin.inject_stabilization(_Any())
     assert any("camera is not identified" in line for line in plugin.journal)
