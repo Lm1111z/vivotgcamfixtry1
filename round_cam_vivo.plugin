@@ -7,11 +7,12 @@ __description__ = (
     "кадр перестал дрожать). Кроме этого: бесшовное переключение камер больше не выключает "
     "стабилизацию, кнопки зума остаются родными (телевик на своём месте), не открывшаяся камера "
     "перезапускается сама, запись не замирает раз в 10 секунд. Это правка плагина Round Cam Fix "
-    "(Pixel) 1.2 для Vivo X300. Про зум: кнопки 0,7 / 1 / 3 оставлены родными; отдельного модуля 6× "
-    "на X300 нет. Доступен ли сторонним приложениям перископ 3× (70 мм) — решает один журнал "
-    "версии 3.4: строка «physical=none» в 3.2–3.3 была ошибкой самого плагина (его читатель умел "
-    "разворачивать только Java-массивы, а getPhysicalCameraIds() отдаёт java.util.Set), поэтому тот "
-    "вывод отозван. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
+    "(Pixel) 1.2 для Vivo X300. Про зум: кнопки 0,7 / 1 / 3 оставлены родными, отдельного модуля 6× "
+    "на X300 нет. Перископ 3× (70 мм) приложению виден — журналы 3.4–3.6 показали его как модуль "
+    "cam 3 с оптическим отношением 2,97×, а по кнопке 3× приложение просит у камеры только 2,96×: "
+    "чуть меньше порога, поэтому телефон остаётся на основном сенсоре и кропает его — отсюда мыло. "
+    "Тумблер «Телевик в упор» (выключен по умолчанию) поднимает запрос до 3,33×, чтобы HAL перешёл "
+    "на модуль 3; кнопки и фронталку он не трогает. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
     "Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и "
     "сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и "
     "камеры».\n\n"
@@ -21,17 +22,19 @@ __description__ = (
     "V2509A, Android 17: the preview stopped shaking). Also: seamless camera switching no longer "
     "disables stabilization, the zoom buttons stay native, a camera that failed to open restarts by "
     "itself, and recording does not freeze every "
-    "10 seconds. About zoom: the buttons stay 0.7 / 1 / 3 and the X300 has no 6x module. Whether "
-    "third-party apps can reach the 3x periscope (70 mm) is answered by a single 3.4 journal: the "
-    "physical=none line in 3.2 and 3.3 was this plugin's own bug (its reader only understood Java "
-    "arrays, while getPhysicalCameraIds() returns a java.util.Set), so that verdict is withdrawn. "
+    "10 seconds. About zoom: the buttons stay 0.7 / 1 / 3 and the X300 has no 6x module. The 3x "
+    "periscope (70 mm) is visible to apps: the 3.4-3.6 journals found it as module cam 3 with an "
+    "optical ratio of 2.97x, while the 3x button only asks the camera for 2.96x - a hundredth below "
+    "the switch point, so the phone stays on the main sensor and crops it, which is the softness. "
+    "The Telephoto at full reach switch (off by default) lifts the request to 3.33x so the HAL "
+    "moves to module 3; it does not add zoom buttons and never touches the front camera. "
     "A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram "
     "or AyuGram Preferences → Chats → Camera → Camera Type: Camera X; everything in the plugin is "
     "already on. If the settings screen does not open, the log and the camera report can be copied "
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.6"
+__version__ = "3.7"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -73,6 +76,9 @@ CAPTURE_REQUEST = "android.hardware.camera2.CaptureRequest"
 CAMERA_METADATA = "android.hardware.camera2.CameraMetadata"
 CAMERA_DEVICE = "android.hardware.camera2.CameraDevice"
 CAPTURE_SESSION = "android.hardware.camera2.CameraCaptureSession"
+# CaptureRequest$Builder.build(): единственная точка, где зум ещё можно поправить до отправки —
+# CameraX пишет CONTROL_ZOOM_RATIO в собранный билдер, а не в шаблон из createCaptureRequest.
+REQUEST_BUILDER = "android.hardware.camera2.CaptureRequest$Builder"
 
 # CameraMetadata: LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1 (в 1.5 было наоборот)
 LENS_FACING_FRONT = 0
@@ -82,7 +88,9 @@ STAB_ON = 1                     # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MOD
 STAB_PREVIEW = 2                # ..._MODE_PREVIEW_STABILIZATION, с Android 13
 OPTICAL_ON = 1                  # CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
 STAB_RECHECK = 0.5              # с, как часто в горячем пути проверяем, не закрылась ли камера
-ZOOM_LOG_MAX = 12               # сколько раз за открытие камеры показать запрос зума в журнале
+ZOOM_LOG_MAX = 26               # сколько раз за открытие камеры показать запрос зума в журнале
+TELE_LIFT = 0.12                # на сколько выше оптического отношения модуля поднять запрос зума
+TELE_BAND = 0.80                # с какого запроса считаем, что пользователь целился в телевик
 NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
 SDK_TIRAMISU = 33
 
@@ -388,15 +396,25 @@ def cap_values() -> dict:
 
 
 def cap_names(caps) -> str:
-    """Список возможностей камеры человекочитаемыми именами; неизвестные номера — как n<число>."""
+    """Список возможностей камеры человекочитаемыми именами; неизвестные номера — как n<число>.
+
+    Дубли уходят из строки, но остаются видны: в журнале 3.6 у обеих камер Vivo HAL перечислил
+    возможность 4 дважды (`yuv_reprocessing` в списке встречалось два раза). Это либо правка HAL,
+    либо наш читатель массива — молча убрать дубль значило бы оставить след недосказанным."""
     m = {v: k.lower() for k, v in cap_values().items()}
-    out = []
+    out, extra = [], 0
     for c in caps:
         try:
-            out.append(m.get(int(c), f"n{int(c)}"))
+            name = m.get(int(c), f"n{int(c)}")
         except Exception:
-            out.append("?")
-    return ",".join(out) if out else "-"
+            name = "?"
+        if name in out:
+            extra += 1
+            continue
+        out.append(name)
+    if not out:
+        return "-"
+    return ",".join(out) + (f" (+{extra} repeated by the HAL)" if extra else "")
 
 
 def java_type_name(obj) -> str:
@@ -453,6 +471,51 @@ def boxed(value):
             _box_way[0] = name
             return out
     return jint(value)
+
+
+_box_float_way = [None]  # способ упаковки, который дал java.lang.Float
+
+
+def is_java_float(obj) -> bool:
+    try:
+        return "Float" in str(obj.getClass().getName())
+    except Exception:
+        return False
+
+
+def boxed_float(value):
+    """float как java.lang.Float — по той же причине, по какой int нужен java.lang.Integer.
+
+    CaptureRequest.CONTROL_ZOOM_RATIO — это Key<Float>, а Python float через SDK доезжает как
+    java.lang.Double, и камера на это жалуется ровно так же, как на Long в 2.4. Пробуем способы
+    упаковки по очереди и запоминаем тот, который сработал."""
+    ways = (
+        ("valueOf", lambda: jclass("java.lang.Float").valueOf(jfloat(value))),
+        ("ctor", lambda: jclass("java.lang.Float")(jfloat(value))),
+        ("reflect", lambda: new_instance("java.lang.Float", jfloat(value))),
+    )
+    if _box_float_way[0] is not None:
+        for name, make in ways:
+            if name != _box_float_way[0]:
+                continue
+            try:
+                out = make()
+            except Exception:
+                _box_float_way[0] = None
+                break
+            if is_java_float(out):
+                return out
+            _box_float_way[0] = None
+            break
+    for name, make in ways:
+        try:
+            out = make()
+        except Exception:
+            continue
+        if is_java_float(out):
+            _box_float_way[0] = name
+            return out
+    return jfloat(value)
 
 
 _interop_state = [None]  # None — ещё не проверяли, False — класса нет, True — есть
@@ -759,6 +822,24 @@ class RepeatingRequestHook(MethodHook):
             self.plugin.log_once("repeat-hook", f"repeating request: {e}")
 
 
+class ZoomReachHook(MethodHook):
+    """CaptureRequest$Builder.build(): момент, когда запрос собран и ещё можно поправить зум.
+
+    Шаблон из createCaptureRequest для зума бесполезен (CameraX дописывает ratio позже — журнал
+    3.6 это показал), а setRepeatingRequest получает уже неизменяемый CaptureRequest. Здесь же
+    билдер ещё живой: читаем CONTROL_ZOOM_RATIO и, если включён тумблер tele_reach, поднимаем его
+    чуть выше оптического отношения телевика, чтобы HAL переключился на перископ."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.plugin.nudge_zoom(param.thisObject)
+        except Exception as e:
+            self.plugin.log_once("reach-hook", f"telephoto: {e}")
+
+
 class SweepHook(MethodHook):
     """PyObject.sweepNative(): раз в 10 с приложение убирает память плагинов и на 0,1–0,2 с
     останавливает Python. Потоки записи кружка в это время ждут, и кружок теряет кадры."""
@@ -824,9 +905,18 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_plan = None     # (ключ, упакованное значение) — считаем один раз на открытие
         self.stab_check_at = 0.0  # когда в горячем пути последний раз спрашивали Java
 
-        self.zoom_last = None     # последний показанный в журнале запрос зума
 
-        self.zoom_key = None      # последний показанный запрос зума + модуль HAL
+        self.zoom_key = None      # последний показанный запрос зума
+        self.zoom_min = None      # самый маленький и самый большой запрос зума за открытие камеры
+        self.zoom_max = None
+        self.nudge_sets = 0       # сколько запросов подняли до телевика
+        self.tele_pid = None      # суб-модуль, похожий на перископ, и его оптический крат
+        self.tele_ratio = 0.0
+        self.phys_keys = None     # ключи запроса, доступные для физических камер
+        self.reach_on = None      # тумблер tele_reach, перечитывается раз в STAB_RECHECK
+        self.reach_front = True   # открыта ли фронталка: по умолчанию «да», то есть не поднимаем
+        self.reach_check_at = 0.0
+        self.reach_off = False    # камера отказала поднимать зум — больше не пробуем
         self.selector = None      # камера, для которой собирается превью
         self.selector_at = 0.0
         self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
@@ -848,6 +938,7 @@ class RoundCamVivoPlugin(BasePlugin):
             (LENS_STOPS, "opticalZoomRatios", 3, LensStopsHook(self)),
             (CAMERA_DEVICE, "createCaptureRequest", 1, CameraDeviceHook(self)),
             (CAPTURE_SESSION, "setRepeatingRequest", 3, RepeatingRequestHook(self)),
+            (REQUEST_BUILDER, "build", 0, ZoomReachHook(self)),
             (PYOBJECT, "sweepNative", 0, SweepHook(self)),
         )
         refs, absent = [], []
@@ -880,7 +971,10 @@ class RoundCamVivoPlugin(BasePlugin):
                         "off while stabilization is on" if self.stab_over_dual() else "as in the app")
                      + ", zoom buttons "
                      + ("rewritten for Pixel" if self.get_setting("tele_stop", False) else "native")
-                     + (", rear 30 fps" if self.get_setting("rear_no_60", False) else ""))
+                     + (", rear 30 fps" if self.get_setting("rear_no_60", False) else "")
+                     # по этой строке видно, был ли тумблер включён во время съёмки
+                     + ", telephoto lift "
+                     + ("on" if self.get_setting("tele_reach", False) else "off"))
         self.log_msg("camera type: " + self.camera_type_name()
                      + " (the plugin works with Camera X only)")
         self.log_msg("app stabilization setting: " + self.app_stabilization())
@@ -1037,6 +1131,26 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "Rewrites the native zoom stops for a Pixel 11 Pro. On the Vivo X300 "
                                           "there is nothing to rewrite yet: the 3.4 journal says whether the "
                                           "app can reach the periscope (physical=… and zoom verdict:)")),
+                lambda: Switch(key="tele_reach", default=False,
+                               text=tr("Телевик в упор", "Telephoto at full reach"),
+                               subtext=tr("Журнал 3.6: по кнопке 3× приложение просит у камеры 2,96×, "
+                                          "а перископ совпадает с основным модулем по углу обзора на "
+                                          "2,97×. Запрос на сотые доли не дотягивает до точки "
+                                          "переключения, поэтому телефон остаётся на основном "
+                                          "сенсоре и просто кропает его — отсюда мыло. "
+                                          "Тумблер поднимает запрос до 3,33×, чтобы HAL перешёл "
+                                          "на модуль 3. Кнопки 0,7 / 1 / 3 он не меняет и фронталку "
+                                          "не трогает. Включите, снимите кружок на 3× и "
+                                          "сравните: стало резче — телевик подключился",
+                                          "The 3.6 journal: at the 3x button the app asks the camera "
+                                          "for 2.96x, while the periscope matches the main module at "
+                                          "2.97x. The request falls a hundredth short of the switch "
+                                          "point, so the phone stays on the main sensor and crops it "
+                                          "- that is the softness. This switch lifts the request to "
+                                          "3.33x so the HAL moves to module 3. It does not change the "
+                                          "0.7 / 1 / 3 buttons and never touches the front camera. "
+                                          "Turn it on, record at 3x and compare: a sharper frame "
+                                          "means the telephoto is live")),
                 lambda: Switch(key="rear_no_60", default=False,
                                text=tr("30 FPS на тылу ради стабилизации", "30 fps on the rear for stabilization"),
                                subtext=tr("Электронная стабилизация на многих телефонах работает только до 30 кадров. "
@@ -1134,12 +1248,22 @@ class RoundCamVivoPlugin(BasePlugin):
                              "up is a digital crop; the periscope cannot be switched on from a plugin")
             else:
                 best = max(tele, key=lambda t: t[1]) if tele else None
+                if best:
+                    self.tele_pid, self.tele_ratio = best[0], best[1]
                 lines.append("zoom verdict: sub-cameras are visible (" + ", ".join(with_phys)
                              + ")"
                              + (f"; telephoto candidate: cam {best[0]} (optical {best[1]:.2f}×, ois "
-                                f"{best[2]}) — 4.0 is about making CameraX stream from it"
+                                f"{best[2]}) — the zoom request has to clear that number for the "
+                                "HAL to use it"
                                 if best else "; no module with a narrower field of view was found — "
                                              "the telephoto is either absent or hidden"))
+                if best is not None:
+                    lines.append("module readout: an app cannot ask the HAL which sub-camera is "
+                                 "streaming (the public CameraCharacteristics has no "
+                                 "getActivePhysicalId)"
+                                 + (f"; phys_keys={self.phys_keys} means a stream cannot be pinned to "
+                                    "a module either — the zoom ratio is the only lever" if
+                                    self.phys_keys == 0 else ""))
         except Exception as e:
             lines.append(f"cameras: {e}")
         return " | ".join(lines) if lines else "cameras: not available"
@@ -1316,6 +1440,7 @@ class RoundCamVivoPlugin(BasePlugin):
         if pids:
             try:  # можно ли вообще слать запросы конкретному суб-модулю
                 keys = java_items(chars.getAvailablePhysicalCameraRequestKeys())
+                self.phys_keys = len(keys)
                 parts.append(f"phys_keys={len(keys)}")
             except Exception:
                 pass
@@ -1549,6 +1674,41 @@ class RoundCamVivoPlugin(BasePlugin):
             return ([(stab_key, STAB_ON, "EIS on")], "electronic stabilization on")
         return None, None
 
+    def maybe_refresh_reach(self):
+        """Раз в STAB_RECHECK: тумблер tele_reach и какая камера открыта.
+
+        Фронталку не трогаем принципиально: телевика там нет, а поднятый зум приблизил бы лицо.
+        Если камеру опознать не удалось, считаем её фронтальной — хуже не станет никому."""
+        if now() - self.reach_check_at <= STAB_RECHECK:
+            return
+        self.reach_check_at = now()
+        self.refresh_reach()
+        try:
+            session = self.session()
+            self.reach_front = session is None or is_front(session)
+        except Exception:
+            self.reach_front = True
+
+    def refresh_reach(self):
+        """Тумблер tele_reach перечитывается раз в STAB_RECHECK и отмечается в журнале при смене:
+        по этой строке видно, что настройка действительно сохранилась и заработала."""
+        try:
+            on = bool(self.get_setting("tele_reach", False))
+        except Exception:
+            on = False
+        if on == self.reach_on:
+            return
+        self.reach_on = on
+        if not on:
+            return
+        if self.tele_ratio:
+            self.log_msg(f"telephoto: the plugin lifts the zoom request to "
+                         f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x (module {self.tele_pid} "
+                         f"matches at {self.tele_ratio:.2f}x)")
+        else:
+            self.log_msg("telephoto: the switch is on, but the camera report found no "
+                         "telephoto module — there is nothing to lift the zoom to")
+
     def round_camera_open(self) -> bool:
         """Открыт ли кружок прямо сейчас: по нему решаем, следить ли за чужими сессиями."""
         if self.ctx:
@@ -1570,45 +1730,88 @@ class RoundCamVivoPlugin(BasePlugin):
             ratio = float(raw) if raw is not None else None
         except Exception as e:
             self.log_once("zoom-ratio", f"zoom: CONTROL_ZOOM_RATIO is not readable ({one_line(e, 60)})")
-        cam = "?"
-        try:
-            chars = self.camera_characteristics()
-            if chars is not None:
-                cam = str(chars.getActivePhysicalId(request))
-        except Exception as e:
-            cam = f"? ({one_line(e, 40)})"
-        key = (None if ratio is None else round(ratio, 2), cam)
+        if ratio is None:
+            self.log_once("zoom-none", "zoom: the app leaves CONTROL_ZOOM_RATIO unset in the request "
+                                       "that goes to the session (the zoom is applied somewhere else)")
+        else:
+            self.zoom_min = ratio if self.zoom_min is None else min(self.zoom_min, ratio)
+            self.zoom_max = ratio if self.zoom_max is None else max(self.zoom_max, ratio)
+        key = None if ratio is None else round(ratio, 1)   # 0.1: иначе анимация зума съедает лимит
         if key == self.zoom_key:
             return
         self.zoom_key = key
         self.zoom_logged += 1
         if self.zoom_logged <= ZOOM_LOG_MAX:
+            lifted = (self.tele_ratio and ratio is not None
+                      and abs(ratio - self.tele_ratio * (1.0 + TELE_LIFT)) < 0.02)
             self.log_msg("zoom: the session asks for "
                          + (f"{ratio:.2f}x" if ratio is not None else "no ratio (the app crops itself)")
-                         + f" → the HAL answers with module {cam}")
+                         + (" (lifted by the plugin)" if lifted else ""))
 
-    def observe_zoom(self, builder):
-        """Какой зум приложение просит у камеры в этом запросе.
+    def nudge_zoom(self, builder):
+        """Поднять запрос зума чуть выше оптического отношения телевика (тумблер tele_reach).
 
-        Нужно для 4.0: по кнопке 3× видно, уезжает ли CONTROL_ZOOM_RATIO на 3.0 (тогда
-        переключение на перископ — дело HAL) или остаётся около 1.0 (тогда приложение
-        само кропает кадр и никто его не поправит)."""
+        Журнал 3.6: по кнопке 3× приложение отправляет 2.96x, а перископ (cam 3) совпадает
+        по углу обзора на 2.97x. Запрос на сотые доли не дотягивает до точки переключения,
+        HAL остаётся на основном сенсоре и кропает его — отсюда «мыльный зум». Поднимаем до
+        tele_ratio·1,12 (≈3.33x), то есть ровно за порог, и проверяем, что билдер принял.
+        Фронтальную камеру не трогаем: телевика там нет, и 3× на ней стал бы ближе к лицу.
+        """
+        if builder is None or self.reach_off or not self.tele_ratio:
+            return
+        self.maybe_refresh_reach()
+        if not self.reach_on or self.reach_front:
+            return
+        key = static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO")
         try:
-            raw = builder.get(static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO"))
+            raw = builder.get(key)
             value = float(raw) if raw is not None else None
         except Exception as e:
-            self.log_once("zoom-get", f"zoom: CONTROL_ZOOM_RATIO is not readable ({one_line(e, 60)})")
+            self.log_once("reach-get", f"telephoto: CONTROL_ZOOM_RATIO is not readable in the built "
+                                       f"request ({one_line(e, 60)})")
             return
-        if value is None:
-            self.log_once("zoom-none", "zoom: the app leaves CONTROL_ZOOM_RATIO unset in the request "
-                                       "(the zoom is applied somewhere else)")
+        target = self.tele_ratio * (1.0 + TELE_LIFT)
+        if value is None or value < self.tele_ratio * TELE_BAND or value >= target:
             return
-        if self.zoom_last is not None and abs(value - self.zoom_last) < 0.05:
+        obj = boxed_float(target)
+        try:
+            builder.set(key, obj)
+        except Exception as e:
+            self.reach_off = True
+            self.log_msg("telephoto: the camera refused the lifted zoom (" + one_line(e, 90)
+                         + ") — the plugin stopped trying, the zoom is left to the app")
             return
-        self.zoom_last = value
-        self.zoom_logged += 1
-        if self.zoom_logged <= ZOOM_LOG_MAX:
-            self.log_msg(f"zoom: the request asks for {value:.2f}x")
+        self.nudge_sets += 1
+        if self.nudge_sets == 1:
+            try:  # проверка типа: Double вместо Float камера отвергнет так же, как Long в 2.4
+                got = builder.get(key)
+                holds = java_type_name(got) if got is not None else "nothing"
+            except Exception as e:
+                holds = f"unreadable ({one_line(e, 40)})"
+            self.log_msg(f"telephoto: the request goes out as {target:.2f}x instead of {value:.2f}x "
+                         f"(module {self.tele_pid} matches at {self.tele_ratio:.2f}x, so the request "
+                         f"has to clear that point; the request holds {holds})")
+
+    def zoom_summary(self):
+        """Итог по зуму за открытие камеры: лимит строк мог съесть плато, а нужен именно верх."""
+        lo, hi, nudge = self.zoom_min, self.zoom_max, self.nudge_sets
+        self.zoom_min = self.zoom_max = None
+        self.nudge_sets = 0
+        if lo is None:
+            return
+        line = (f"zoom summary: the app asked between {lo:.2f}x and {hi:.2f}x "
+                f"({self.zoom_logged} changes)")
+        if self.tele_ratio:
+            line += f", the periscope (cam {self.tele_pid}) matches at {self.tele_ratio:.2f}x"
+            if nudge:
+                line += f", the plugin lifted {nudge} request{'s' if nudge != 1 else ''} to " \
+                        f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x"
+            elif hi < self.tele_ratio:
+                line += " — the request stayed below that point, so 3× was a crop of the main sensor"
+            else:
+                line += " — the request passed that point: if the frame is still soft, the module " \
+                        "switched but the stream is too small"
+        self.log_msg(line)
 
     def apply_request_stabilization(self, builder):
         """Стабилизация в билдер запроса камеры.
@@ -1626,7 +1829,7 @@ class RoundCamVivoPlugin(BasePlugin):
             # раз в полсекунды проверяем, что кружок ещё открыт: чужие камеры не трогаем
             if now() - self.stab_check_at > STAB_RECHECK:
                 self.stab_check_at = now()
-                self.observe_zoom(builder)
+                self.refresh_reach()
                 if (not self.ctx and self.active is None) or \
                         (self.active is not None and is_closed(self.active)):
                     self.stab_summary()
@@ -1755,9 +1958,13 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_sets = 0
         self.stab_plan = None
         self.stab_check_at = 0.0
-        self.zoom_last = None
         self.zoom_logged = 0
         self.zoom_key = None
+        self.zoom_min = self.zoom_max = None
+        self.nudge_sets = 0
+        self.reach_off = False
+        self.reach_front = True
+        self.reach_check_at = 0.0
         self.ctx.append({"s": session, "t0": now(), "applied": set()})
 
     def bind_end(self, session):
@@ -1960,6 +2167,7 @@ class RoundCamVivoPlugin(BasePlugin):
         try:
             if is_closed(t["s"]):
                 self.stab_summary()
+                self.zoom_summary()
                 self.stop_watch(key, "camera closed")
                 if self.active is not None and self.active.hashCode() == key:
                     self.active = None  # не держим в памяти ни камеру, ни экран записи
