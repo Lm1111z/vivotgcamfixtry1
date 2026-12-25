@@ -171,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.12"
+    assert mod.__version__ == "3.13"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -190,7 +190,10 @@ def main():
         "ois": True,
         "rear_no_60": False,
         "tele_stop": False,
-        "tele_lift": True,    # 3.9: on by default, otherwise 4.0 never gets tested
+        # 3.13: выключен. Журнал 3.12 прочитал id модулей прямо из результатов съёмки: модуль 2
+        # держал 0.76-10.00x, модуль 4 — 0.67-1.68x, модуль 3 не появился ни разу. Крат здесь линзу
+        # не выбирает, значит подъём только режет тот же сенсор сильнее и молча меняет кадр 3x.
+        "tele_lift": False,
         # 3.11: on by default. Three journals came with the readout off because the user cannot
         # reach the settings screen; without it 4.0 cannot be answered at all. The safety net is
         # the probe_live marker, not the default (see the unfinished-run test below).
@@ -495,7 +498,8 @@ def main():
     assert plugin.lens_named == 1 and plugin.lens_seen == 1
     assert any("the HAL streams module 3" in line for line in plugin.journal), plugin.journal
     assert any("found the switch point" in line for line in plugin.journal), plugin.journal
-    assert any("read from the request" in line for line in plugin.journal), plugin.journal
+    assert any("the zoom is not readable from the result" in line for line in plugin.journal), \
+        plugin.journal
 
     # а вот если не читается сам id модуля — readout глушится, и это правда
     plugin.probe_ref, plugin.key_lens = "ref", _Key("CaptureResult$Key", "id")
@@ -508,6 +512,41 @@ def main():
     plugin.observe_capture_result(_Blind(), _GoodRequest())
     assert plugin.probe_ref is False
     assert any("do not carry the sub-camera id" in line for line in plugin.journal), plugin.journal
+    plugin.clear_state()
+
+    # 3.13: журнал 3.12 поймал расхождение — в сессию ушло 3.33x, а результат вернул 2.08x, и из-за
+    # этого лесенка не шагнула ни на ступень. Считаться она обязана по запросу.
+    plugin.clear_state()
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.probe_ref, plugin.key_names_done, plugin.key_names_named = "ref", True, True
+    plugin.key_lens = _Key("CaptureResult$Key", "id")
+    plugin.key_ratio = _Key("CaptureResult$Key", "zoom")
+    plugin.key_ask = _Key("CaptureRequest$Key", "zoom")
+    plugin.key_crop = None
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.lift_step, plugin.lift_locked, plugin.lift_maxed, plugin.lift_stuck = 0, False, False, 0
+
+    class _Split:
+        """Запрос говорит 3.33x, результат — 2.08x: ровно то, что показал журнал 3.12."""
+
+        def get(self, key):
+            return "2" if key.tag == "id" else 2.08
+
+    class _SplitReq:
+        def get(self, key):
+            return 3.33
+
+    plugin.journal, plugin.lens_last, plugin.lens_range = [], None, {}
+    plugin.observe_capture_result(_Split(), _SplitReq())
+    assert plugin.lens_range["2"] == (3.33, 3.33), plugin.lens_range      # не 2.08
+    assert any("the request says 3.33x but the result reports 2.08x" in line
+               for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.lens_last = "2"
+    for _ in range(mod.LIFT_PATIENCE):
+        plugin.observe_capture_result(_Split(), _SplitReq())
+    assert plugin.lift_step == 1, plugin.lift_step
+    assert any("the plugin tries 3.71x" in line for line in plugin.journal), plugin.journal
     plugin.clear_state()
 
     # чем закончилась слепота — двумя разными строками, а не одной общей
@@ -551,10 +590,35 @@ def main():
 
     plugin.probe_key_names(_Tags([_Tag(mod.META_ACTIVE_ID), _Tag(mod.META_ZOOM_RATIO),
                                   _Tag("android.noise.frame")]))
-    assert plugin.key_names_done is True
     line = plugin.journal[-1]
-    assert "the result carries 3 tags" in line and "activePhysicalId" in line, line
+    assert "the first result carries 3 tags" in line and "activePhysicalId" in line, line
     assert "zoomRatio" in line, line
+    # 3.13: фронталка не логическая, её список ничего не доказывает — теги тыла перечисляются
+    # отдельной строкой, на первом ответе с названным модулем
+    plugin.journal = []
+    plugin.clear_state()
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.probe_ref, plugin.key_names_done, plugin.key_names_named = "ref", False, False
+    plugin.key_lens, plugin.key_ratio, plugin.key_ask, plugin.key_crop = (
+        _Key("CaptureResult$Key", "id"), _Key("CaptureResult$Key", "zoom"), None, None)
+
+    class _Rear:
+        def __init__(self, tags):
+            self.tags = tags
+
+        def getKeys(self):
+            return self.tags
+
+        def get(self, key):
+            return "2" if key.tag == "id" else 1.0
+
+    plugin.observe_capture_result(
+        _Rear([_Tag(mod.META_ACTIVE_ID), _Tag("android.noise.frame")]), None)
+    got = [line for line in plugin.journal if "carries 2 tags" in line]
+    assert len(got) == 2, plugin.journal              # первый ответ + ответ с названным модулем
+    assert "the first result naming module 2 carries 2 tags" in got[1], plugin.journal
+    assert "activePhysicalId" in got[1], got[1]
+    assert plugin.key_names_named is True and plugin.key_names_done is True
     plugin.journal = []
     plugin.key_names_done = False
     plugin.probe_key_names(_Tags([_Tag("android.noise.frame")]))
@@ -670,13 +734,16 @@ def main():
     assert plugin.lens_range["2"][1] == 2.96 and plugin.lens_range["3"][1] == 10.0
     plugin.journal = []
     plugin.lens_map_summary()
+    # 3.13: если перископ в карте есть — это и есть ответ 4.0, и строка обязана это назвать
     assert any("lens map: module 2: 1.00-2.96x, module 3: 3.33-10.00x" in line
-               and "switches by itself" in line for line in plugin.journal), plugin.journal
+               and "the periscope (module 3) does stream" in line
+               for line in plugin.journal), plugin.journal
     assert plugin.lens_range == {}
     plugin.journal = []
     plugin.lens_range = {"2": (1.0, 10.0)}
     plugin.lens_map_summary()
-    assert any("one module served the whole zoom range" in line
+    # 3.13: с известным перископом строка обязана называть его по имени, а не прятать за «whole range»
+    assert any("one module served the zoom range" in line and "module 3 never appeared" in line
                for line in plugin.journal), plugin.journal
     plugin.journal = []
     plugin.probe_ref, plugin.lens_range = None, {}
@@ -956,18 +1023,24 @@ def main():
     plugin.tele_pid, plugin.tele_ratio = "3", 2.97
     plugin.settings = {}
     plugin.refresh_reach()
-    assert plugin.reach_on is True and plugin.journal != []   # on by default since 3.9
+    # 3.13: подъём по умолчанию выключен, и журнал обязан сказать почему — «off» без объяснения
+    # читается ровно как в 3.7/3.8, где выключенным оказывалось то, что никто не включал.
+    assert plugin.reach_on is False, plugin.reach_on
+    assert any("the lift is off by default since 3.13" in line and "never streamed" in line
+               for line in plugin.journal), plugin.journal
+    assert any("module 3" in line for line in plugin.journal), plugin.journal
     plugin.journal = []
-    plugin.reach_on = None
     plugin.settings["tele_lift"] = False
     plugin.refresh_reach()
-    assert plugin.reach_on is False and plugin.journal == []
+    assert plugin.reach_on is False and plugin.journal == []      # то же состояние — без повтора
     plugin.settings["tele_lift"] = True
     plugin.refresh_reach()
     assert plugin.reach_on is True
-    # 3.10 names the corridor in the journal: the 3.9 line only said "lifts to 3.33x", so the
-    # over-wide band (2.38x) stayed invisible while 401 requests were being pulled up.
-    assert any("the lift switch is on" in line and "2.73x to 3.33x goes out as 3.33x" in line
+    # 3.10 named the corridor; 3.13 fixed what it promised: the ceiling of the corridor is
+    # tele_ratio * 1.05 (3.12x), not the step itself, otherwise the line claimed the plugin also
+    # rewrites a deliberate pinch at 4x.
+    assert any("the lift switch is on" in line and "2.73x to 3.12x goes out as 3.33x" in line
+               and "a deliberate pinch above 3.12x is left alone" in line
                for line in plugin.journal), plugin.journal
     plugin.journal = []
     plugin.reach_on = None
@@ -1168,8 +1241,13 @@ def main():
                "probe_live", "previous run left an open camera", "callback class",
                "def key_family", "def result_key", "android.logicalMultiCamera.activePhysicalId",
                "android.control.zoomRatio", "android.scaler.cropRegion", "CaptureResult$Key",
-               "cannot list its own tags", "none of them named a sub-camera",
-               "no capture result reached the plugin", "cropped to", "read from the request",
+               "cannot list its own tags", "def probe_physical_support", "physical-camera APIs:",
+               "the lift is off by default since 3.13", "although the camera was told up to",
+               "stream, and this is where it takes over", "the request says",
+               "def size_lever_note", "size lever:", "offering", "is offered by every module",
+               "the first result naming module",
+               "the zoom is not readable from the result",
+               "no capture result reached the plugin", "cropped to", "readable from the request",
                "def observe_zoom", "def maybe_refresh_reach",
                "def zoom_gate", "def lifted_zoom", "def arm_lens_probe", "def zoom_summary",
                "com.exteragram.messenger.camera.CameraLensSwitcher",
@@ -1211,7 +1289,7 @@ def main():
     mod.static_field = saved_field
     plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.12" in line for line in plugin.journal)
+    assert any("version 3.13" in line for line in plugin.journal)
     # 3.9: the report names the installed app version — that is what 3.8 misread as R8 renaming
     assert any("app version unknown" in line or "app " in line for line in plugin.journal)
     assert any("the plugin writes the request keys itself" in line for line in plugin.journal)
@@ -1219,6 +1297,11 @@ def main():
     assert any("zoom buttons native" in line for line in plugin.journal)
     # 3.9: журнал обязан показывать, был ли тумблер телевика включён во время съёмки,
     # и по умолчанию он включён — иначе 4.0 снова уедет непроверенной
+    # 3.13: по умолчанию выключен — и в строке настроек должно быть видно именно это
+    assert any("telephoto lift off" in line for line in plugin.journal), plugin.journal
+    plugin.settings["tele_lift"] = True
+    plugin.journal = []
+    plugin.on_plugin_load()
     assert any("telephoto lift on" in line for line in plugin.journal), plugin.journal
     plugin.settings["tele_lift"] = False
     plugin.journal = []
@@ -1256,6 +1339,105 @@ def main():
         assert hasattr(mod, helper), helper
 
     # camera report is a string even without Android
+    # 3.13: журнал 3.12 показал переключение 4 ↔ 2 и ни одного кадра на cam 3. Строка
+    # «the HAL switches by itself» на таких данных вводила в заблуждение.
+    plugin.clear_state()
+    plugin.probe_ref = "ref"
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.zoom_session_max = 10.0
+    plugin.journal = []
+    plugin.lens_range = {"2": (0.76, 10.0), "4": (0.67, 1.68)}
+    plugin.lens_map_summary()
+    assert any("module 3 (the periscope) never streamed, although the camera was told up to 10.00x"
+               in line for line in plugin.journal), plugin.journal
+    assert not any("switches modules by itself" in line for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.lens_range = {"2": (0.76, 3.0), "3": (3.05, 10.0)}
+    plugin.lens_map_summary()
+    assert any("the periscope (module 3) does stream" in line
+               for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.lens_range = {"2": (0.76, 10.0)}
+    plugin.lens_map_summary()
+    assert any("one module served the zoom range up to 10.00x" in line
+               for line in plugin.journal), plugin.journal
+    plugin.journal = []
+    plugin.tele_pid = None
+    plugin.lens_range = {"2": (0.76, 10.0), "4": (0.67, 1.68)}
+    plugin.lens_map_summary()
+    assert any("switches modules by itself" in line for line in plugin.journal), plugin.journal
+    plugin.clear_state()
+
+    # 3.13: последний рычаг после провала крата — размер потока. Плагин обязан честно сказать,
+    # есть ли у перископа размер, которого нет у соседей, и списокит ли его логическая камера.
+    plugin.clear_state()
+    plugin.tele_pid, plugin.tele_cam = "3", "0"
+    plugin.phys_sizes = {"2": {(4080, 3072), (1792, 1008), (3840, 2160)},
+                         "3": {(4096, 3072), (1792, 1008), (3840, 2160)},
+                         "4": {(3264, 2448), (1792, 1008)}}
+    plugin.cam_sizes = {"0": {(4096, 3072), (4080, 3072), (1792, 1008), (3840, 2160)}}
+    line = plugin.size_lever_note()
+    assert "module 3 is the only sub-camera offering 4096x3072" in line, line
+    assert "the other modules top out at 4080x3072" in line, line
+    assert "the logical camera does list 4096x3072" in line, line
+    assert "1792x1008 is offered by every module" in line, line
+    # размер есть у модуля, но логическая камера его не отдаёт стороннему приложению — ветка закрыта
+    plugin.cam_sizes = {"0": {(4080, 3072), (1792, 1008), (3840, 2160)}}
+    line = plugin.size_lever_note()
+    assert "none of those sizes is listed by the logical camera" in line, line
+    # уникальных размеров нет вовсе: рычага нет и выдумывать его нельзя
+    plugin.phys_sizes = {"2": {(4080, 3072)}, "3": {(4080, 3072)}}
+    assert "no size of its own" in plugin.size_lever_note()
+    plugin.phys_sizes, plugin.tele_pid = {}, None
+    assert "not measured" in plugin.size_lever_note()
+    plugin.clear_state()
+
+    # 3.13: существование API для физического потока проверяется только рефлекцией, ничего не
+    # вызывается и не хукается — это решение о том, вообще возможна ветка 4.1 или нет
+    class _M:
+        def __init__(self, n):
+            self.n = n
+
+        def getName(self):
+            return self.n
+
+    class _Cls:
+        def __init__(self, methods):
+            self.methods = methods
+
+        def getDeclaredMethods(self):
+            return [_M(n) for n in self.methods]
+
+    classes = {
+        "androidx.camera.core.CameraSelector$Builder": ["setPhysicalCameraId", "setLensFacing"],
+        "androidx.camera.core.resolutionselector.ResolutionSelector$Builder": ["setTargetSize"],
+        "android.hardware.camera2.params.OutputConfiguration": ["setPhysicalCameraId"],
+        "android.hardware.camera2.CaptureRequest$Builder": ["setPhysicalCameraId", "getCameraId"],
+    }
+    saved_class = mod.java_class
+    mod.java_class = lambda name: _Cls(classes[name]) if name in classes else None
+    line = plugin.probe_physical_support()
+    assert "CameraSelector.Builder: setPhysicalCameraId" in line, line
+    assert "ResolutionSelector.Builder: no physical-camera method" in line, line
+    assert "CaptureRequest.Builder: setPhysicalCameraId" in line, line
+
+    class _Boom:
+        def getDeclaredMethods(self):
+            raise RuntimeError("denied")
+
+    mod.java_class = lambda name: _Boom()
+    assert "unreadable" in plugin.probe_physical_support()
+    class ClassAbsent(Exception):
+        pass
+
+    def _raise_absent(name):
+        raise ClassAbsent(name)
+
+    mod.java_class = _raise_absent
+    assert "class absent" in plugin.probe_physical_support()
+    mod.java_class = saved_class
+    plugin.clear_state()
+
     assert isinstance(plugin.camera_report(), str)
     assert plugin.camera_type_name() == "unknown"
 
