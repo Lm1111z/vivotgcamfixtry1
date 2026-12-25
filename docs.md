@@ -24,7 +24,21 @@
 Отсутствующие в конкретной сборке методы просто пропускаются (`find_method` → `None`),
 плагин не падает; `OPTIONAL` скрывает выключатель, который без этого метода не работает.
 
-## Стабилизация: почему Camera2Interop
+## Стабилизация: три пути, по порядку
+
+1. **Родной CameraX (основной).** `ExteraConfig.getCameraStabilization()` → `true` на время
+   `rebindCamera`, плюс форс `Preview.Builder.setPreviewStabilizationEnabled(true)`.
+   Приложение считает `stabilizationEnabled = config && isPreviewStabilizationSupported(selector)`
+   и CameraX сам ставит `CONTROL_VIDEO_STABILIZATION_MODE = PREVIEW_STABILIZATION`.
+   Работает, если камера заявляет этот режим (`video_stab=on/preview` в отчёте).
+2. **Camera2Interop (EIS `ON`)** — если `PREVIEW_STABILIZATION` у камеры нет. В exteraGram 13.1.1
+   `Camera2Interop$Extender` из плагина недоступен (`stabilization: EIS via Camera2Interop failed
+   (<ошибка>)`), поэтому путь резервный.
+3. **Бесшовный режим** — приложение само вызывает `setPreviewStabilizationEnabled(!isDualMode && …)`,
+   и мы туда не вмешиваемся: форс в concurrent-сессии может уронить бесшовное переключение.
+   В журнале это `stabilization: seamless mode has it off, the app disables it there`.
+
+## Как это устроено было задумано (Camera2Interop)
 
 В `CameraXSession` стабилизация включается так:
 

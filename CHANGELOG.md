@@ -1,5 +1,31 @@
 # Изменения
 
+## 1.6 — стабилизация через родной путь CameraX
+
+Лог 1.5 с устройства: `stabilization: Camera2Interop is not available, left as is` — в сборке
+exteraGram 13.1.1 класс `Camera2Interop$Extender` для плагина недоступен (R8/сборка), поэтому
+инжект ключей Camera2 не работал. Заодно из отчёта о камерах видно, что **обе** камеры заявляют
+`video_stab=on/preview` — то есть родная `PREVIEW_STABILIZATION` поддерживается.
+
+- **Новый путь стабилизации — родной для CameraX:**
+  - `StabilizationConfigHook`: на время открытия камеры `ExteraConfig.getCameraStabilization()`
+    возвращает `true` (на фронталке с включённым «Без стабилизации» — `false`; в бесшовном режиме
+    не вмешиваемся, приложение там гасит её само);
+  - `PreviewStabilizationHook`: `Preview.Builder.setPreviewStabilizationEnabled(true)`, если камера
+    умеет `PREVIEW_STABILIZATION`;
+  - Interop (EIS `ON`) остался третьим путём, но теперь пишет в журнал настоящую ошибку:
+    `stabilization: EIS via Camera2Interop failed (<тип>: <текст>)`.
+- `new_instance()` понимает varargs-конструкторы (fallback через `Object[]`).
+- **Исправлены константы `LENS_FACING_FRONT = 0`, `LENS_FACING_BACK = 1`** — в 1.5 было наоборот,
+  поэтому в отчёте тыл подписывался как «front». Теперь линза определяется сначала по состоянию
+  сессии (`CameraXSession.isFrontface`), потом по характеристикам.
+- **`zoom stops (camera <id>, <front|rear>, max <N>x): 0.7×, 1×, 3×`** — в журнале видно камеру,
+  линзу и максимум зума (по логу 1.5: у тыла родные стопы 0.7× / 1× / 3×, телевик на 3×).
+- В бесшовном режиме стабилизация сознательно не включается (`stabilization: seamless mode has it
+  off, the app disables it there`): форс в concurrent-сессии может уронить само бесшовное
+  переключение. В настройках появилась строка-пояснение.
+- Версия 1.6.
+
 ## 1.5 — стабилизация заработала
 
 - **Исправлен баг 1.4: статика Camera2 не читалась.** `Class.forName(...)` (своя `java_class`)
