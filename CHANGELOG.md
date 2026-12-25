@@ -1,5 +1,28 @@
 # Изменения
 
+## 3.3 — телевик на X300 недоступен: вывод по журналу 3.2
+
+```
+camera ids: 0, 1 (2 total)
+camera 0: back, focal=6.25mm, …, zoom=0.67-10.0x, max_digital=10x, ois=on, physical=none
+```
+
+Тыловая логическая камера не объявляет физических модулей, а `CameraLensStops.lensSet()` строит
+кнопку телевика только при `getPhysicalCameraIds().size() >= 2`. Значит 3× в кружках — цифровой
+кроп с 200 МП модуля, перископ 70 мм CameraX недоступен; правкой стопов это не лечится.
+
+- `camera_shape(chars)` — общий хелпер: возвращает (id, ошибку), так что `physical=none` и
+  `physical=error (…)` теперь разные диагнозы (в 3.2 оба выглядели как отсутствие поля).
+- `lens_stops`: если суб-камер нет, стопы подписываются `0.7× (wider FOV), 1× (main),
+  3× (digital crop)` + строка-объяснение; если есть — `3× (telephoto)` и список id.
+- `camera_line`: `caps=<int list>`, `logical=yes/-` (18 = LOGICAL_MULTI_CAMERA),
+  `concurrent=yes/-` (15 = CONCURRENT_CAMERA), `streams=N, max=WxH` из
+  `SCALER_STREAM_CONFIGURATION_MAP.getOutputSizes(SurfaceTexture)`.
+- Описание плагина (RU и EN) и subtext тумблера `tele_stop`: обещание телевика на Vivo убрано,
+  причина описана явно.
+- Смоук-тест: `lens_name(ratio, real_lens=False)` → «digital crop» / «wider FOV»; маркеры нового
+  отчёта в исходнике; версия 3.3.
+
 ## 3.2 — горячий путь без Java-вызовов, отчёт о физических модулях
 
 Журнал 3.1: `keys in capture request #116` — то есть `CameraDevice.createCaptureRequest` вызывается

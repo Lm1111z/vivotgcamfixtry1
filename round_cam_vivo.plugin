@@ -6,9 +6,11 @@ __description__ = (
     "стабилизация включена, электронная выключена (проверено на Vivo X300, V2509A, Android 17: "
     "кадр перестал дрожать). Кроме этого: бесшовное переключение камер больше не выключает "
     "стабилизацию, кнопки зума остаются родными (телевик на своём месте), не открывшаяся камера "
-    "перезапускается сама, запись не замирает раз в 10 секунд. Кнопка 3× на Vivo X300 и есть "
-    "перископ (70 мм) — отдельного модуля 6× в этом телефоне нет. Это правка плагина Round Cam Fix "
-    "(Pixel) 1.2 для Vivo X300. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
+    "перезапускается сама, запись не замирает раз в 10 секунд. Это правка плагина Round Cam Fix "
+    "(Pixel) 1.2 для Vivo X300. Про зум: кнопки 0,7 / 1 / 3 оставлены родными; отдельного модуля 6× "
+    "на X300 нет, а перископ 3× (70 мм) телефон не отдаёт сторонним приложениям — в журнале видно "
+    "«camera ids: 0, 1» и «physical=none», — поэтому 3× в кружках остаётся цифровым кропом, и "
+    "плагином это не включается. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
     "Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и "
     "сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и "
     "камеры».\n\n"
@@ -16,15 +18,18 @@ __description__ = (
     "works: the plugin writes the same keys into the camera request that the app's own Camera2 path "
     "writes — optical stabilization on, electronic stabilization off (verified on the Vivo X300, "
     "V2509A, Android 17: the preview stopped shaking). Also: seamless camera switching no longer "
-    "disables stabilization, the zoom buttons stay native (the telephoto lens sits where the phone "
-    "put it), a camera that failed to open restarts by itself, and recording does not freeze every "
-    "10 seconds. A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram "
+    "disables stabilization, the zoom buttons stay native, a camera that failed to open restarts by "
+    "itself, and recording does not freeze every "
+    "10 seconds. About zoom: the buttons stay 0.7 / 1 / 3; the X300 has no 6x module and it does not "
+    "give third-party apps its 3x periscope (the journal shows camera ids: 0, 1 and physical=none), "
+    "so 3x in video messages stays a digital crop and no plugin can switch it on. A port of "
+    "Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram "
     "or AyuGram Preferences → Chats → Camera → Camera Type: Camera X; everything in the plugin is "
     "already on. If the settings screen does not open, the log and the camera report can be copied "
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.2"
+__version__ = "3.3"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -916,10 +921,12 @@ class RoundCamVivoPlugin(BasePlugin):
                 lambda: Header(text=tr("Основная камера", "Rear camera")),
                 lambda: Switch(key="tele_stop", default=False,
                                text=tr("Кнопка телевика на 5× (Pixel)", "Telephoto button at 5× (Pixel)"),
-                               subtext=tr("Переписывает родные зум-стопы под Pixel 11 Pro. На Vivo не нужно: "
-                                          "с родными стопами телевик стоит на своём месте",
-                                          "Rewrites the native zoom stops for a Pixel 11 Pro. Not needed on Vivo: "
-                                          "with native stops the telephoto lens stays where the phone put it")),
+                               subtext=tr("Переписывает родные зум-стопы под Pixel 11 Pro. На Vivo X300 не "
+                                          "нужно и не поможет: телефон не отдаёт сторонним приложениям "
+                                          "перископ (в журнале physical=none), так что 3× — кроп",
+                                          "Rewrites the native zoom stops for a Pixel 11 Pro. On the Vivo X300 it "
+                                          "does nothing useful: the phone keeps its periscope from third-party "
+                                          "apps (the journal shows physical=none), so 3x is a digital crop")),
                 lambda: Switch(key="rear_no_60", default=False,
                                text=tr("30 FPS на тылу ради стабилизации", "30 fps on the rear for stabilization"),
                                subtext=tr("Электронная стабилизация на многих телефонах работает только до 30 кадров. "
@@ -1042,14 +1049,26 @@ class RoundCamVivoPlugin(BasePlugin):
                 out.append(f"cam {pid}: {one_line(e, 70)}")
         return "; ".join(out)
 
+    @staticmethod
+    def stream_note(chars) -> str:
+        """Сколько размеров превью даёт камера и самый большой из них: по нему видно, есть ли
+        запас разрешения, чтобы цифровой зум 3× оставался резким."""
+        try:
+            sizes = java_items(chars.get(static_field(CAMERA_CHARS, "SCALER_STREAM_CONFIGURATION_MAP"))
+                               .getOutputSizes(jclass("android.graphics.SurfaceTexture")))
+            best = None
+            for size in sizes:
+                w, h = jnum(size.getWidth()), jnum(size.getHeight())
+                if best is None or w * h > best[0] * best[1]:
+                    best = (w, h)
+            return f"streams={len(sizes)}, max={best[0]}x{best[1]}" if best else "streams=0"
+        except Exception as e:
+            return f"streams=? ({one_line(e, 50)})"
+
     def camera_line(self, manager, cam_id) -> str:
         chars = manager.getCameraCharacteristics(cam_id)
-        pids, physical, phys_err = [], [], ""
-        try:
-            pids = list(java_items(chars.getPhysicalCameraIds()))
-            physical = [str(pid) for pid in pids]
-        except Exception as e:
-            phys_err = f"physical=error ({one_line(e, 70)})"
+        pids, phys_err = self.camera_shape(chars)
+        physical = list(pids)
         parts = []
         facing = jnum(chars.get(static_field(CAMERA_CHARS, "LENS_FACING")))
         parts.append("front" if facing == LENS_FACING_FRONT else "back")
@@ -1082,6 +1101,12 @@ class RoundCamVivoPlugin(BasePlugin):
             details = self.physical_details(chars, pids)
             if details:
                 parts.append(details)
+        caps = int_list(chars.get(static_field(CAMERA_CHARS, "REQUEST_AVAILABLE_CAPABILITIES")))
+        parts.append("caps=" + (",".join(str(c) for c in caps) if caps else "-"))
+        # 18 = LOGICAL_MULTI_CAMERA, 15 = CONCURRENT_CAMERA: без них перископ не открыть
+        parts.append("logical=" + ("yes" if 18 in caps else "-"))
+        parts.append("concurrent=" + ("yes" if 15 in caps else "-"))
+        parts.append(self.stream_note(chars))
         parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
         return f"camera {cam_id}: " + ", ".join(parts)
 
@@ -1495,14 +1520,28 @@ class RoundCamVivoPlugin(BasePlugin):
         return 60
 
     @staticmethod
-    def lens_name(ratio) -> str:
+    def camera_shape(chars):
+        """Физические модули логической камеры: (список id, причина отказа).
+
+        Пустой список без ошибки — так делают HAL, которые не отдают сторонним приложениям
+        перископ и ширик отдельными камерами (Vivo X300). Отдельно фиксируем исключение:
+        «не удалось прочитать» и «камер нет» — это разные диагнозы."""
+        try:
+            return [str(pid) for pid in java_items(chars.getPhysicalCameraIds())], ""
+        except Exception as e:
+            return [], f"error ({one_line(e, 70)})"
+
+    @staticmethod
+    def lens_name(ratio, real_lens=True) -> str:
         """Какая линза стоит за зум-стопом Vivo X300: 0,65× — ширик 15 мм, 1× — 200 МП 23 мм,
         3× — перископ 70 мм. Отдельного модуля 6× на X300 нет: в родной камере это кроп
         с перископа (140 мм эквивалент), а не четвёртая линза."""
         if ratio < 0.85:
-            return "ultrawide"
+            return "ultrawide" if real_lens else "wider FOV"
         if ratio <= 1.6:
             return "main"
+        if not real_lens:
+            return "digital crop"
         if ratio <= 5.0:
             return "telephoto"
         return "telephoto crop"
@@ -1533,10 +1572,23 @@ class RoundCamVivoPlugin(BasePlugin):
                     except Exception:
                         pass
                 where += ")"
+            real, note = True, ""
+            try:
+                if cam_id is not None:
+                    phys, err = self.camera_shape(self.characteristics_of(cam_id))
+                    if err:
+                        note = f" — the sub-camera list could not be read ({err})"
+                    elif not phys:
+                        real = False
+                        note = (" — this phone hands third-party apps no sub-cameras, so the stop"
+                                " above 1× is a digital crop, not the periscope")
+                    else:
+                        note = " — the telephoto module is exposed: " + ", ".join(phys)
+            except Exception:
+                pass
             self.log_once(f"stops-native-{cam_id}",
-                          f"zoom stops{where}: " + ", ".join(f"{v:g}× ({self.lens_name(v)})" for v in vals)
-                          + (" — the periscope is here, the app just has no fourth stop"
-                             if any(1.6 < v <= 5.0 for v in vals) else ""))
+                          f"zoom stops{where}: "
+                          + ", ".join(f"{v:g}× ({self.lens_name(v, real)})" for v in vals) + note)
         if not vals or not self.get_setting("tele_stop", False):
             return None
         out = [float(int(v) + 1) if v > 1.5 and v - int(v) > 0.05 else v for v in vals]
