@@ -1,4 +1,4 @@
-# Round Cam Fix (Vivo) 1.5 — камера кружков для Vivo X300
+# Round Cam Fix (Vivo) 1.6 — камера кружков для Vivo X300
 
 Плагин для **AyuGram / exteraGram** (движок плагинов, клиент ≥ 13.1.1), который правит съёмку
 кружков в режиме **Camera X**. Это исправленная версия плагина **Round Cam Fix (Pixel) 1.2**
@@ -15,6 +15,23 @@
    раз в 10 секунд, отключённые 60 FPS на фронталке.
 
 ---
+
+## Что нового в 1.6 (после 1.5)
+
+1. **Стабилизация теперь идёт родным путём CameraX.** В логе 1.5 было
+   `stabilization: Camera2Interop is not available` — в этой сборке exteraGram класса
+   `Camera2Interop.Extender` для плагина нет. Поэтому теперь плагин:
+   - говорит приложению «стабилизация включена» (`ExteraConfig.getCameraStabilization()` → `true`
+     на время открытия камеры), после чего CameraX сам включает `PREVIEW_STABILIZATION`;
+   - дополнительно форсирует `Preview.Builder.setPreviewStabilizationEnabled(true)`;
+   - и только если камера не умеет `PREVIEW_STABILIZATION` — пробует обычный EIS через Interop
+     (и, если не выйдет, пишет в журнал настоящую причину).
+2. **Исправлены константы линзы**: `LENS_FACING_FRONT = 0`, `LENS_FACING_BACK = 1`
+   (в 1.5 было наоборот, поэтому в журнале тыл назывался «front»).
+3. **Зум-стопы с контекстом**: `zoom stops (camera 0, rear, max 10x): 0.7×, 1×, 3×` —
+   видно камеру, линзу и максимум зума.
+4. В настройках появилась пояснительная строка: **в бесшовном режиме стабилизации нет** —
+   это решение самого приложения (с двумя открытыми камерами оно её гасит).
 
 ## Что нового в 1.5 (после 1.4)
 
@@ -65,7 +82,7 @@
    https://github.com/Lm1111z/vivotgcamfixtry1
    ```
 
-4. Установите **Round Cam Fix (Vivo) 1.5** и включите его.
+4. Установите **Round Cam Fix (Vivo) 1.6** и включите его.
 5. Проверьте: Настройки → **Чаты → Камера → Тип камеры: Camera X**.
 
 В самом плагине всё уже настроено под Vivo — трогать тумблеры не нужно.
@@ -108,7 +125,8 @@
 - **не должно быть** `seamless switching is off` — если вы не выбрали режим «Выключено»;
 - `memory cleanup waits while the camera is open` — это **норма**, так и задумано;
 - `camera type: CAMERA_X` — выбран правильный тип камеры (любой другой = плагин не работает);
-- `stabilization: rear camera, ON` и `stabilization ON` в строке открытия — стаба встала;
+- `stabilization: rear camera, PREVIEW_STABILIZATION on` и `stabilization on` в строке
+  открытия — стаба встала; `stabilization: seamless mode has it off…` — вы в бесшовном режиме;
 - `zoom stops (camera 0): …` — какие кнопки зума строит приложение;
 - `camera 0: back, focal=…, zoom=1.00-…x, video_stab=on, ois=on` — что телефон умеет.
 

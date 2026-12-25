@@ -125,9 +125,13 @@ def load_plugin():
 def main():
     mod = load_plugin()
 
+    # facing constants: CameraMetadata.LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1
+    assert mod.LENS_FACING_FRONT == 0
+    assert mod.LENS_FACING_BACK == 1
+
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "1.5"
+    assert mod.__version__ == "1.6"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -169,7 +173,7 @@ def main():
     assert plugin.lens_stops(None) is None
     # tele_stop off -> native stops are kept, but they are written to the journal
     assert plugin.lens_stops([1.0, 4.29], "0") is None
-    assert any("zoom stops (camera 0): 1×, 4.29×" in line for line in plugin.journal)
+    assert any("zoom stops" in line and "1×, 4.29×" in line for line in plugin.journal)
     # tele_stop on -> the Pixel 4.29x -> 5x rewrite
     plugin.settings = {"tele_stop": True}
     assert plugin.lens_stops([1.0, 4.29], "0") == [1.0, 5.0]
@@ -196,9 +200,11 @@ def main():
     names = {name for _cls, name, _n in registered}
     assert "buildPreview" in names
     assert "build" in names
+    assert "setPreviewStabilizationEnabled" in names
     assert "isRoundDualAvailable" in names
+    assert "getCameraStabilization" in names
     assert plugin.absent == ()
-    assert any("version 1.5" in line for line in plugin.journal)
+    assert any("version 1.6" in line for line in plugin.journal)
     assert any("stabilization forced via Camera2Interop" in line for line in plugin.journal)
     assert any("seamless switching as in the app" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
