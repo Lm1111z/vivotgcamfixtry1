@@ -20,7 +20,9 @@ __description__ = (
     "в 3.7 ронял exteraGram в безопасный режим. Вывод из журнала 3.8: в стоящей на телефоне сборке нет "
     "ни CameraActiveLens, ни CameraLensSwitcher (исходники 13.1.1 не выкладывались, а в 13.2.2 эти "
     "классы есть), поэтому спросить у приложения, каким модулем оно стримит, негде. За этим id плагин теперь "
-    "следит сам, в результатах съёмки, и с 3.11 эта подписка включена по умолчанию: четыре журнала "
+    "следит сам, в результатах съёмки — с 3.12 разобрав ключи (крат читается из запроса, модуль "
+    "и кроп из результата, отказ одного ключа больше не глушит другой; список тегов результата "
+    "печатается в журнал), и с 3.11 эта подписка включена по умолчанию: четыре журнала "
     "подряд пришли без единой строки про модуль, потому что тумблер в настройках с телефона так и не "
     "нашли. Выключить её можно одним тапом — пункт меню «Round Cam Fix: чтение модулей (вкл / выкл)»; "
     "если прошлый запуск оставил камеру открытой, плагин сам отказывается от подписки на этот раз. "
@@ -61,7 +63,7 @@ __description__ = (
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.11"
+__version__ = "3.12"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -130,6 +132,13 @@ LIFT_LADDER = (1.12, 1.25, 1.45, 1.70, 2.00)
 TELE_LIFT = LIFT_LADDER[0]      # на сколько выше оптического отношения модуля поднять запрос зума
 LIFT_PATIENCE = 60              # сколько результатов подряд на нашей ступени ждём смены модуля
 PROBE_CRASH_WINDOW = 180.0      # сек: не закрытая за это время сессия считается аварийной
+# Имена тегов метаданных. Нужны, чтобы собрать CaptureResult$Key самим: журнал 3.11 показал на
+# живой ошибке, что ключи CaptureRequest и CaptureResult не взаимозаменяемы, а у CaptureResult
+# ключа крата может и не быть вовсе.
+CAPTURE_RESULT_KEY = "android.hardware.camera2.CaptureResult$Key"
+META_ACTIVE_ID = "android.logicalMultiCamera.activePhysicalId"
+META_ZOOM_RATIO = "android.control.zoomRatio"
+META_CROP = "android.scaler.cropRegion"
 # С какого запроса считаем, что человек целился в телевик. Полоса 0,80 (то есть 2,38×) из журнала
 # 3.9 затягивала в 3,33× весь щипок вокруг 2,4×: 401 поднятый запрос за запись там, где в телевик
 # не целились. 0,92 = 2,73x: кнопка 3x (на ней приложение просит 2,96x) остаётся внутри,
@@ -459,6 +468,44 @@ def cap_names(caps) -> str:
     if not out:
         return "-"
     return ",".join(out) + (f" (+{extra} repeated by the HAL)" if extra else "")
+
+
+def key_family(key) -> str:
+    """К какому классу ключей принадлежит объект: "request", "result" или "unknown".
+
+    CaptureResult.get() принимает только CaptureResult$Key, CaptureRequest.get() — только
+    CaptureRequest$Key. Журнал 3.11: подписка умерла именно здесь — ключ крата достали с
+    CaptureRequest и сунули в результат, и вместе с кратом погиб id модуля, то есть ровно тот
+    ответ, ради которого всё и ставилось. Если тип определить нечем (тестовый двойник, странный
+    враппер), считаем family unknown и пробуем читать: пусть лучше откажет сам Java."""
+    name = java_type_name(key)
+    if "CaptureRequest" in name:
+        return "request"
+    if "CaptureResult" in name:
+        return "result"
+    return "unknown"
+
+
+def result_key(field_name, meta_name, value_class):
+    """Ключ CaptureResult: сначала готовая константа, потом сборка Key(name, type) самим.
+
+    CaptureResult$Key — публичный вложенный класс с конструктором (String, Class), так что тег
+    можно прочитать и без константы. Если ни один путь не дал ключ нужного семейства, возвращаем
+    None — вызывающий обязан сказать об этом вслух, а не молча читать чужим ключом."""
+    found = None
+    try:
+        found = static_field(CAPTURE_RESULT, field_name)
+    except Exception:
+        found = None
+    if found is not None and key_family(found) != "request":
+        return found
+    try:
+        built = new_instance(CAPTURE_RESULT_KEY, meta_name, java_class(value_class))
+    except Exception:
+        built = None
+    if built is not None:
+        return built
+    return found if found is not None and key_family(found) != "request" else None
 
 
 def java_type_name(obj) -> str:
@@ -851,7 +898,10 @@ class LensResultHook(MethodHook):
 
     def after_hooked_method(self, param):
         try:
-            self.plugin.observe_capture_result(param.args[2])
+            # onCaptureCompleted(session, request, result): крат спрашиваем у ЗАПРОСА — только там
+            # CaptureRequest$Key уместен (журнал 3.11). Модуль и кроп — у результата.
+            request = param.args[1] if len(param.args) > 1 else None
+            self.plugin.observe_capture_result(param.args[2], request)
         except Exception as e:
             self.plugin.log_once("lens-hook", f"lens: {e}")
 
@@ -956,6 +1006,14 @@ class RoundCamVivoPlugin(BasePlugin):
         self.probe_ref = None       # None — не пытались, False — нельзя, объект — подписка стоит
         self.key_lens = None
         self.key_ratio = None
+        self.key_ask = None         # CONTROL_ZOOM_RATIO как CaptureRequest$Key: читать из запроса
+        self.key_crop = None        # SCALER_CROP_REGION: по кропу видно, режет ли HAL кадр сам
+        self.key_names_done = False  # теги результата перечисляем один раз на подпись
+        self.lens_seen = 0          # результатов съёмки прочитано
+        self.lens_named = 0         # из них с названным модулем
+        self.crop_last = None
+        self.crop_logged = 0
+        self.crop_max = 0
         self.probe_logged = 0
         self.lens_last = None
         self.lens_probe_state = None     # None — как настройка, True/False — тап по меню
@@ -1431,7 +1489,10 @@ class RoundCamVivoPlugin(BasePlugin):
                     lines.append("module readout: this app build exposes no lens cache to ask "
                                  "(the public CameraCharacteristics has no getActivePhysicalId, and "
                                  "CameraActiveLens is not loadable here); the id does come through in "
-                                 "the capture results — the switch result_probe reads it there"
+                                 "the capture results — the plugin reads them itself since 3.11 "
+                                 "(since 3.12 with the keys separated: the ratio comes from the "
+                                 "request, the module id from the result, and one refused key no "
+                                 "longer silences the other)"
                                  + (f"; phys_keys={self.phys_keys} means a stream cannot be pinned to "
                                     "a module either — the zoom ratio is the only lever" if
                                     self.phys_keys == 0 else ""))
@@ -2074,12 +2135,20 @@ class RoundCamVivoPlugin(BasePlugin):
             self.log_once("probe-none", "lens: this build exposes no onCaptureCompleted(session, "
                                         "request, result) on the camera callback - the readout is off")
             return
+        # Каждый ключ достаём и проверяем по отдельности. В 3.11 одна строка на два ключа убила всю
+        # подписку: CaptureRequest$Key ушёл в CaptureResult.get, и вместе с кратом пропал id модуля.
+        self.key_lens = result_key("LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID",
+                                   META_ACTIVE_ID, "java.lang.String")
+        self.key_ratio = result_key("CONTROL_ZOOM_RATIO", META_ZOOM_RATIO, "java.lang.Float")
+        self.key_crop = result_key("SCALER_CROP_REGION", META_CROP, "android.graphics.Rect")
         try:
-            self.key_lens = static_field(CAPTURE_RESULT, "LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID")
-            self.key_ratio = static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO")
-        except Exception as e:
+            self.key_ask = static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO")
+        except Exception:
+            self.key_ask = None
+        if self.key_lens is None:
             self.probe_ref = False
-            self.log_msg(f"lens: the keys are not readable here ({one_line(e, 90)}) - the readout is off")
+            self.log_msg("lens: this build gives no CaptureResult key for the sub-camera id - the "
+                         "readout is off; the plugin cannot tell which module streams")
             return
         ref = None
         try:
@@ -2097,12 +2166,73 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception:
             cls_name = "unknown"
         self.log_msg("lens: the plugin now watches the capture results to see which sub-camera "
-                     "streams (callback class " + cls_name + ")")
+                     "streams (callback class " + cls_name + "; module key "
+                     + key_family(self.key_lens) + ", zoom key in the result "
+                     + key_family(self.key_ratio) + ", zoom key in the request "
+                     + key_family(self.key_ask) + ", crop key " + key_family(self.key_crop) + ")")
         try:
             # метка «подписка жива»: если приложение умрёт с ней, следующий запуск не подписывается
             self.set_setting("probe_live", now())
         except Exception:
             pass
+
+    def probe_key_names(self, result):
+        """Один раз на подпись перечислить теги результата: что HAL вообще туда кладёт.
+
+        Это ответ на вопрос «нас сломал ключ или телефон»: если тег activePhysicalId в списке
+        есть — виноваты мы, нет — значит Vivo не отчитывается о модуле, и остаются только кроп
+        и размер потока."""
+        self.key_names_done = True
+        try:
+            raw = result.getKeys()
+        except Exception as e:
+            self.log_once("lens-keys", "lens: the result cannot list its own tags ("
+                                        + one_line(e, 80) + ")")
+            return
+        keys = java_items(raw)
+        if not keys:
+            try:
+                keys = list(raw)       # SDK может отдать и то, что перебирается без рефлексии
+            except Exception:
+                keys = []
+        hits = []
+        for key in keys[:160]:
+            try:
+                tag = str(key.getName())
+            except Exception:
+                continue
+            if "logicalMultiCamera" in tag or "zoomRatio" in tag or "cropRegion" in tag \
+                    or "focalLength" in tag:
+                hits.append(tag.split(".")[-1])
+        self.log_msg(f"lens: the result carries {len(keys)} tags; of interest: "
+                     + (", ".join(hits[:6]) if hits else "none of activePhysicalId / zoomRatio / "
+                                                         "cropRegion / focalLength"))
+
+    def observe_crop(self, result, value):
+        """Кроп кадра — второй, независимый от id модуля признак того, какой сенсор стримит."""
+        if self.key_crop is None or result is None:
+            return
+        try:
+            crop = result.get(self.key_crop)
+            if crop is None:
+                return
+            shape = (int(crop.width()), int(crop.height()))
+        except Exception as e:
+            self.key_crop = None
+            self.log_once("lens-crop", "lens: the crop region is not readable ("
+                                        + one_line(e, 80) + ")")
+            return
+        area = shape[0] * shape[1]
+        self.crop_max = max(self.crop_max, area)
+        if shape == self.crop_last or self.crop_logged >= ZOOM_LOG_MAX:
+            return
+        self.crop_last = shape
+        self.crop_logged += 1
+        at = f" at {value:.2f}x" if value is not None else ""
+        share = area / self.crop_max if self.crop_max else 1.0
+        self.log_msg(f"lens: the frame{at} is cropped to {shape[0]}x{shape[1]}"
+                     + (f", {share:.0%} of the widest crop in this session" if share < 0.98
+                        else " — the widest crop of this session, so the sensor area is used whole"))
 
     def find_capture_callback(self, clazz):
         """onCaptureCompleted на реальном классе колбэка: вверх по иерархии, мосты не берём."""
@@ -2126,20 +2256,47 @@ class RoundCamVivoPlugin(BasePlugin):
                 return None
         return None
 
-    def observe_capture_result(self, result):
-        """Id модуля из результата съёмки и карта кратов, на которых он стримил."""
+    def observe_capture_result(self, result, request=None):
+        """Id модуля из результата, крат из запроса, кроп — откуда что дастся.
+
+        Чтения разнесены по try/except. В 3.11 отказ прочесть крат заглушил чтение модуля —
+        и журнал снова молчал про главный вопрос 4.0."""
         if result is None or self.probe_ref is False or not self.round_camera_open():
             return
+        self.lens_seen += 1
+        if not self.key_names_done:
+            self.probe_key_names(result)
+        module = None
         try:
             module = result.get(self.key_lens)
-            raw = result.get(self.key_ratio)
-            value = float(raw) if raw is not None else None
         except Exception as e:
             self.probe_ref = False
             self.log_msg("lens: the results do not carry the sub-camera id (" + one_line(e, 90)
                          + ") - the readout is off")
             return
+        raw = None
+        if self.key_ratio is not None:
+            try:
+                raw = result.get(self.key_ratio)
+            except Exception as e:
+                self.key_ratio = None
+                self.log_once("lens-ratio", "lens: the zoom is not readable from the result ("
+                              + one_line(e, 80) + "), it is read from the request instead")
+        if raw is None and request is not None and self.key_ask is not None:
+            try:
+                raw = request.get(self.key_ask)
+            except Exception as e:
+                self.key_ask = None
+                self.log_once("lens-ask", "lens: the zoom is not readable from the request either ("
+                              + one_line(e, 80) + ")")
+        try:
+            value = float(raw) if raw is not None else None
+        except Exception:
+            value = None
+        self.observe_crop(result, value)
         name = str(module) if module is not None else "none"
+        if name != "none":
+            self.lens_named += 1
         if value is not None and value != value:
             value = None
         # ради этих трёх строк всё и затевалось: HAL либо перешёл на наш модуль, либо нет
@@ -2173,6 +2330,22 @@ class RoundCamVivoPlugin(BasePlugin):
             self.probe_logged += 1
             self.log_msg("lens: the HAL streams module " + name
                          + (f" at {value:.2f}x" if value is not None else ""))
+
+    def lens_blind_note(self):
+        """Вслух о том, что чтение модулей не дало данных — и почему именно."""
+        if self.probe_ref is False or self.probe_ref is None:
+            return
+        if self.lens_named:
+            return
+        if not self.lens_seen:
+            self.log_msg("lens: no capture result reached the plugin while the camera was open — "
+                         "the lift ladder could not move on its own, and the step stays at "
+                         f"{self.lift_target():.2f}x")
+            return
+        self.log_msg(f"lens: {self.lens_seen} capture results were read — "
+                     "none of them named a sub-camera: this HAL does not report which module "
+                     "streams, so the ladder cannot be driven by the zoom ratio; the remaining "
+                     "levers are the crop readout above and the stream size")
 
     def lens_map_summary(self):
         """Одна строка в конце записки: каким модулем телефон отвечал на какие краты."""
@@ -2596,6 +2769,7 @@ class RoundCamVivoPlugin(BasePlugin):
                 self.stab_summary()
                 self.zoom_summary()
                 self.lens_map_summary()
+                self.lens_blind_note()
                 try:
                     self.set_setting("probe_live", 0)   # закрылось само: прошлый запуск чист
                 except Exception:

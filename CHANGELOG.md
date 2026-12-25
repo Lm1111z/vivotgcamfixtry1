@@ -1,5 +1,37 @@
 # Изменения
 
+## 3.12 — журнал 3.11 поймал нашу собственную ошибку: ключи CaptureRequest и CaptureResult не взаимозаменяемы
+
+Впервые за четыре релиза readout запустился — и через 228 мс сам себя выключил:
+
+```
+lens: the plugin now watches the capture results … (callback class
+      androidx.camera.camera2.pipe.creation.Camera2CaptureSequence)
+lens: the results do not carry the sub-camera id (Cannot convert CaptureRequest$Key object to
+      android.hardware.camera2.CaptureResult$Key) - the readout is off
+```
+
+Причина — в 3.11: `self.key_ratio = static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO")` уходил в
+`result.get()`. Два чтения стояли в одном `try`, поэтому отказ крата убил и чтение id модуля —
+ровно тот ответ, ради которого всё затевалось. Лестница (`lift_step_up`) за 10-секундную запись не
+шагнула ни разу: 12 поднятых запросов, все на 3,33×.
+
+- **`key_family(key)`** — `"request"` / `"result"` / `"unknown"` по фактическому классу ключа.
+- **`result_key(field, tag, value_class)`** — сначала константа `CaptureResult`, если её нет или она
+  чужого семейства — сборка `CaptureResult$Key(tag, type)` самим (`Key(String, Class)` публичный).
+- **Крат читается из `CaptureRequest`** (`param.args[1]` в том же `onCaptureCompleted`), модуль — из
+  `CaptureResult`. Каждое чтение в своём `try/except`: нечитаемый крат больше не глушает readout,
+  а нечитаемый кроп не влияет ни на что.
+- **`probe_key_names()`** — один раз на подпись печатает число тегов результата и все интересующие
+  (`activePhysicalId`, `zoomRatio`, `cropRegion`, `focalLength`). Разделяет «виноват ключ» и
+  «HAL не отчитывается».
+- **`observe_crop()`** — второй независимый признак: `the frame at 3.33x is cropped to 1365x1024,
+  11% of the widest crop in this session`. Полный кроп = сенсор используется целиком.
+- **`lens_blind_note()`** — в конце записки одна из двух честных строк: результатов не было вовсе,
+  или они были, но модуль не назван (тогда лестницу кратом не двигать, и остаётся поток).
+- Счётчики `lens_seen` / `lens_named`, ключ `key_ask`, состояние `key_crop`/`crop_*` сбрасываются в
+  `clear_state()`. Версия 3.12; хуков по-прежнему 14, Camera2 и фронталка не тронуты.
+
 ## 3.11 — диагностика включена по умолчанию, подъём стал лесенкой
 
 Журнал 3.10: `the plugin lifted 296 requests to 3.33x`, `the camera is told 3.33x`, ключи

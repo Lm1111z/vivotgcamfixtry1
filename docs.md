@@ -493,6 +493,67 @@ camera 0: …, zoom=0.67-10.0x, physical=2,3,4, phys_keys=0, logical=yes
 бесследно: в конце строки появляется `(+1 repeated by the HAL)`. Правило: телеметрия обязана
 показывать сомнение, а не прятать его.
 
+## 3.12: readout заработал — и умер от нашего ключа
+
+### Что показал журнал 3.11
+
+```
+18:43:05.816 version 3.11, app 13.1.1 (72379), hooks 14 of 14
+18:43:05.936 cam 3: via=manager, focal=13.3mm, equiv≈70mm, ratio=2.97x, ois=on, max=4096x3072@30fps
+18:43:11.579 telephoto: the lift switch is on — any request from 2.73x to 3.33x goes out as 3.33x
+18:43:11.877 lens: the plugin now watches the capture results to see which sub-camera streams
+             (callback class androidx.camera.camera2.pipe.creation.Camera2CaptureSequence)
+18:43:12.105 lens: the results do not carry the sub-camera id (Cannot convert CaptureRequest$Key
+             object to android.hardware.camera2.CaptureResult$Key) - the readout is off
+18:43:18.486 telephoto: the zoom is lifted to 3.33x instead of 2.80x
+18:43:26.305 zoom summary: the app asked for 14 different values between 1.00x and 6.00x, the
+             session was told 1.00x to 5.96x, the plugin lifted 12 requests to 3.33x
+18:43:26.306 #2: camera closed
+```
+
+Три важных факта.
+
+1. **`result_probe` по умолчанию включён и сработал**: подписка встала на реальный класс
+   `androidx.camera.camera2.pipe.creation.Camera2CaptureSequence` — то есть в этой сборке приложение
+   пользуется CameraX camera2 *pipe*, а не старым `camera2.impl`. Метод `onCaptureCompleted` найден,
+   хук вызывается — иначе не было бы второй строки.
+2. **Умер readout не из-за телефона, а из-за нас.** `CaptureResult.get()` принимает только
+   `CaptureResult$Key`, а мы передали `CaptureRequest$Key` для `CONTROL_ZOOM_RATIO` (ключ брали с
+   `CaptureRequest`). Chaquopy честно отказался конвертировать. Оба чтения сидели в одном
+   `try/except`, поэтому вместе с кратом погиб и `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` — а строка
+   в журнале обвинила в этом телефон («the results do not carry the sub-camera id»). Это ровно тот
+   тип неправды, который я запрещал себе с 3.10: вывод там, где данных нет.
+3. **Лестница не двинулась** — ей нечем было: `lift_step_up()` вызывается только из обработчика
+   результатов. 12 подъёмов остались на 3,33×, и «телевика нет» в этом ролике ничего не говорит о
+   пороге Vivo.
+
+### Как это починено
+
+| что | как |
+| --- | --- |
+| ключ проверяется на семейство | `key_family()` по `getClass().getName()` |
+| нужного ключа нет | `result_key()` собирает `CaptureResult$Key(tag, type)` сам |
+| крат | читается из `CaptureRequest` (`param.args[1]`), где его ключ и лежит |
+| модуль и кроп | читаются из `CaptureResult`, каждый в своём `try/except` |
+| «виноват ключ или HAL?» | `probe_key_names()` печатает теги результата: `the result carries N tags; of interest: …` |
+| второй признак | `observe_crop()`: `cropped to 1365x1024, 11% of the widest crop in this session` |
+| чем всё кончилось | `lens_blind_note()`: «результатов не было» или «N прочитано, ни в одном модуль не назван» |
+
+Зачем кроп, если есть id модуля: `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` HAL заполняет только если
+сам считает камеру логической и поддерживает уровень 3.5+; `phys_keys=0` в том же журнале — намёк, что
+с этим не всё гладко. Размер `SCALER_CROP_REGION` — величина, которую Vivo обязан отдавать на каждом
+кадре, и она меняется в момент переключения линзы: перископ с 70 мм даёт полный массив, основной
+сенсор при 3× — вырезанную треть. Два независимых источника вместо одного означают, что четвёртый
+релиз подряд без ответа не повторится.
+
+### Что дальше, если и это не сработает
+
+Если журнал 3.12 скажет `none of activePhysicalId / zoomRatio / cropRegion / focalLength` — значит
+результаты съёмки в этой сборке вообще не содержат того, по чему видно линзу. Тогда ответ на 4.0
+даёт только косвенная ветка: **размер потока** (задача 4.1) — заставить HAL открыть cam 3 большим
+`Preview`/`VideoCapture` разрешением, потому что кратом, как уже показал журнал 3.11, он не
+переключается ни на 3,33×, ни (вероятно) выше.
+
 ## 3.11: четыре журнала без `lens:` — и что из этого следует
 
 ### Что показал журнал 3.10
