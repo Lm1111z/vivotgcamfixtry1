@@ -66,6 +66,28 @@ previewBuilder.setPreviewStabilizationEnabled(!isDualMode && enablePreviewStabil
 - камера не открылась — сработает watchdog 1.2 (перепуск `rebindCamera`), а тумблер
   `force_stab` полностью выключает вмешательство.
 
+## Почему в 1.3 не было экрана настроек
+
+`Selector(..., subtext=...)` — у `Selector` в SDK нет параметра `subtext`, `create_settings()`
+падал с `TypeError`. Плюс сам `Selector` в старых сборках мог отсутствовать в `ui.settings`,
+и тогда падал импорт всего модуля. В 1.4:
+
+* `Selector` не используется, `ui.settings` импортируется в `try/except`;
+* строки собираются по одной через `make_rows`, сломанная строка пропускается;
+* `create_settings()` целиком в `try/except` → в худшем случае пустой экран, но хуки работают;
+* журнал доступен через пункт меню (`MenuItemType.DRAWER_MENU`), а не только с экрана настроек.
+
+## Диагностика
+
+* `camera type: <CAMERA_1|CAMERA_2|CAMERA_X>` — `ExteraConfig.getCameraType().name()`.
+  Важно: по умолчанию приложение ставит `CameraType.CAMERA_X` только при
+  `SharedConfig.getDevicePerformanceClass() == PERFORMANCE_CLASS_HIGH`, иначе `CAMERA_1` —
+  в этих режимах хуки `CameraXSession` не срабатывают вообще, и плагин ничего не меняет.
+* `camera <id>: ...` — по каждой камере: `focal`, `zoom` (`CONTROL_ZOOM_RATIO_RANGE`),
+  `video_stab` (`CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES`), `ois`
+  (`LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION`), `physical` (`getPhysicalCameraIds`),
+  `stab_key` (ключ есть в `getAvailableCaptureRequestKeys`). По этим данным правится телевик.
+
 ## Бесшовное переключение
 
 `InstantCameraView` берёт возможность из `CameraXSession.isRoundDualAvailable(context)`, а та
@@ -88,7 +110,7 @@ previewBuilder.setPreviewStabilizationEnabled(!isDualMode && enablePreviewStabil
 | `ois` | Switch | `true` | оптическая стабилизация, если камера умеет (новое) |
 | `tele_stop` | Switch | **`false`** | переписывание зум-стопов под Pixel (в 1.2 было `true`) |
 | `uw_720p` | Switch | **`false`** | кадр 1280×720 для ширика (в 1.2 было `true`) |
-| `dual_mode` | Selector | `0` | 0 — как в приложении, 1 — выкл, 2 — всегда вкл (заменил `single_cam`) |
+| `dual_force` | Switch | `false` | всегда включать две камеры (бесшовно); `false` — как в приложении |
 | `watchdog` | Switch | `true` | автоперезапуск камеры |
 | `defer_sweep` | Switch | `true` | без замираний раз в 10 секунд |
 

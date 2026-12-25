@@ -7,17 +7,19 @@ __description__ = (
     "(телевик на своём месте), не открывшаяся камера перезапускается сама, запись не "
     "замирает раз в 10 секунд. Это правка плагина Round Cam Fix (Pixel) 1.2 для Vivo X300 "
     "(V2509A, Android 17). Как включить: Настройки AyuGram или exteraGram → Чаты → Камера → "
-    "Тип камеры: Camera X, в плагине всё уже включено.\n\n"
+    "Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал "
+    "и сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и камеры».\n\n"
     "EN: Video message camera fix for Vivo X300 and other Camera X phones: stabilization is "
     "forced on through Camera2Interop (EIS and OIS, both cameras), seamless camera switching "
     "is no longer disabled, the zoom buttons stay native (the telephoto lens sits where the "
     "phone put it), a camera that failed to open restarts by itself, recording does not freeze "
     "every 10 seconds. A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300 (V2509A, "
     "Android 17). How to enable: AyuGram or exteraGram Preferences → Chats → Camera → "
-    "Camera Type: Camera X, everything in the plugin is already on."
+    "Camera Type: Camera X, everything in the plugin is already on. If the settings screen does not "
+    "open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "1.3"
+__version__ = "1.4"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -28,7 +30,19 @@ from android_utils import copy_to_clipboard, run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
 from java import jarray, jclass, jfloat, jint
 from ui.bulletin import BulletinHelper
-from ui.settings import Divider, Header, Selector, Switch, Text
+
+# Настройки и пункт меню — в try/except: если в этой версии приложения чего-то нет,
+# хуки камеры всё равно должны встать. Selector не используем совсем: в 1.3 из-за него
+# экран настроек падал целиком (у него нет параметра subtext).
+try:
+    from ui.settings import Divider, Header, Switch, Text
+except Exception:
+    Divider = Header = Switch = Text = None
+
+try:
+    from base_plugin import MenuItemData, MenuItemType
+except Exception:
+    MenuItemData = MenuItemType = None
 
 SESSION = "com.exteragram.messenger.camera.CameraXSession"
 ROUND_VIEW = "org.telegram.ui.Components.InstantCameraView"
@@ -319,13 +333,12 @@ class DualAvailableHook(MethodHook):
 
     def before_hooked_method(self, param):
         try:
-            mode = self.plugin.dual_mode()
-            if mode == DUAL_OFF:
+            if self.plugin.dual_mode() == DUAL_OFF:
                 param.setResult(False)
                 self.plugin.log_once("dual-off", "seamless switching is off (plugin setting)")
-            elif mode == DUAL_ON:
+            elif self.plugin.dual_force():
                 param.setResult(True)
-                self.plugin.log_once("dual-on", "seamless switching is on (plugin setting)")
+                self.plugin.log_once("dual-on", "seamless switching is forced on (plugin setting)")
         except Exception as e:
             self.plugin.log_once("dual-err", f"seamless switching: {e}")
 
@@ -470,20 +483,58 @@ class RoundCamVivoPlugin(BasePlugin):
         self.log_msg(f"=== {datetime.now():%d.%m.%Y} version {__version__}, hooks "
                      f"{len(targets) - len(absent)} of {len(targets)}"
                      + (f", missing: {', '.join(absent)}" if absent else ""))
-        dual = self.dual_mode()
         self.log_msg("settings: stabilization "
                      + ("forced via Camera2Interop" if self.get_setting("force_stab", True)
                         else "as the app set it")
                      + ", seamless switching "
-                     + ("on" if dual == DUAL_ON else "off" if dual == DUAL_OFF else "as in the app")
+                     + ("always on" if self.dual_force() else
+                        "off" if self.dual_mode() == DUAL_OFF else "as in the app")
                      + ", zoom buttons "
                      + ("rewritten for Pixel" if self.get_setting("tele_stop", False) else "native"))
+        self.log_msg("camera type: " + self.camera_type_name()
+                     + " (the plugin works with Camera X only)")
+        for line in self.camera_report().split(" | "):
+            self.log_msg(line)
+        self.add_log_menu_item()
+        self.warn_about_problems(absent)
+
+    def add_log_menu_item(self):
+        """Пункт в меню приложения: скопировать журнал и сведения о камерах.
+        Нужен на случай, если экран настроек плагина не открывается."""
+        if MenuItemType is None or MenuItemData is None:
+            return
+        try:
+            self.menu_id = self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.DRAWER_MENU,
+                text=tr("Round Cam Fix: журнал и камеры", "Round Cam Fix: log and cameras"),
+                on_click=lambda *_: self.copy_camera_report(),
+                item_id="round_cam_vivo_log",
+            ))
+            self.log_msg("menu item added: the log can be copied from the app menu")
+        except Exception as e:
+            self.menu_id = None
+            self.log_msg(f"menu item: {e}")
+
+    def warn_about_problems(self, absent):
+        """Сообщение на экране, если что-то явно не так: не тот тип камеры, не встали хуки."""
+        problems = []
         if any(name not in OPTIONAL for name in absent):
-            try:
-                BulletinHelper.show_error(tr("Round Cam Fix (Vivo) не подходит к этой версии приложения",
-                                             "Round Cam Fix (Vivo) does not support this app version"))
-            except Exception:
-                pass
+            problems.append(tr("плагин не подходит к этой версии приложения",
+                               "the plugin does not support this app version"))
+        camera_type = self.camera_type_name()
+        if camera_type not in ("CAMERA_X", "unknown"):
+            problems.append(tr(f"в приложении выбран тип камеры {camera_type}, нужен Camera X",
+                               f"the app camera type is {camera_type}, Camera X is required"))
+        if "build" in absent:
+            problems.append(tr("стабилизация недоступна: не найден билдер превью CameraX",
+                               "stabilization is unavailable: no CameraX preview builder"))
+        if not problems:
+            return
+        try:
+            BulletinHelper.show_error(tr("Round Cam Fix (Vivo): ", "Round Cam Fix (Vivo): ")
+                                      + "; ".join(problems))
+        except Exception:
+            pass
 
     def on_plugin_unload(self):
         for ref in self.hook_refs:
@@ -493,77 +544,180 @@ class RoundCamVivoPlugin(BasePlugin):
                 pass
         # отложенные опросы не найдут своей камеры и остановятся
         self.hook_refs = ()
+        try:
+            if getattr(self, "menu_id", None):
+                self.remove_menu_item(self.menu_id)
+                self.menu_id = None
+        except Exception:
+            pass
         self.clear_state()
         _class_cache.clear()
         _field_cache.clear()
 
     # ---------- настройки ----------
+    def dual_force(self) -> bool:
+        """Бесшовное переключение: True — включаем принудительно, False — как в приложении."""
+        value = self.get_setting("dual_force", None)
+        if value is not None:
+            return bool(value)
+        return self.dual_mode() == DUAL_ON  # настройка из 1.3, если она уже сохранилась
+
     def dual_mode(self) -> int:
+        """0 — как в приложении, 1 — выключено, 2 — всегда включено (совместимость с 1.3)."""
         try:
             return int(self.get_setting("dual_mode", DUAL_AS_APP))
         except Exception:
             return DUAL_AS_APP
 
+    def make_rows(self, builders):
+        """Собирает строки настроек по одной: одна неудачная строка не убивает весь экран."""
+        rows = []
+        for index, build in enumerate(builders):
+            try:
+                row = build()
+            except Exception as e:
+                self.log_once(f"row-{index}", f"settings row {index}: {e}")
+                continue
+            if row is not None:
+                rows.append(row)
+        return rows
+
     def create_settings(self):
-        items = [
-            Header(text=tr("Фронтальная камера", "Front camera")),
-            Switch(key="front_no_60", default=True,
-                   text=tr("Без 60 FPS", "No 60 FPS"),
-                   subtext=tr("В 60 FPS кадр обрезан и лицо ближе. На основной камере 60 FPS останутся",
-                              "60 FPS crops the frame, so your face looks closer. The rear camera keeps 60 FPS")),
-            Switch(key="front_no_stab", default=False,
-                   text=tr("Без стабилизации", "No stabilization"),
-                   subtext=tr("Только для фронталки: если стабилизация на ней обрезает края кадра",
-                              "Front camera only: in case stabilization crops the edges of its frame")),
-            Header(text=tr("Стабилизация", "Stabilization")),
-            Switch(key="force_stab", default=True,
-                   text=tr("Включить стабилизацию принудительно", "Force stabilization on"),
-                   subtext=tr("CameraX не включает её, если камера не умеет PREVIEW_STABILIZATION. "
-                              "Плагин ставит обычный EIS через Camera2Interop — и на фронталку, и на основную",
-                              "CameraX skips it unless the camera supports PREVIEW_STABILIZATION. "
-                              "The plugin sets plain EIS through Camera2Interop on both cameras")),
-            Switch(key="ois", default=True,
-                   text=tr("Оптическая стабилизация (OIS)", "Optical stabilization (OIS)"),
-                   subtext=tr("Включается, только если камера её умеет", "Applied only if the camera supports it")),
-            Header(text=tr("Основная камера", "Rear camera")),
-            Switch(key="tele_stop", default=False,
-                   text=tr("Кнопка телевика на 5× (Pixel)", "Telephoto button at 5× (Pixel)"),
-                   subtext=tr("Переписывает родные зум-стопы под Pixel 11 Pro. На Vivo не нужно: "
-                              "с родными стопами телевик стоит на своём месте",
-                              "Rewrites the native zoom stops for a Pixel 11 Pro. Not needed on Vivo: "
-                              "with native stops the telephoto lens stays where the phone put it")),
-            Switch(key="uw_720p", default=False,
-                   text=tr("Плавный широкий угол в 60 FPS (Pixel)", "Smooth wide angle at 60 FPS (Pixel)"),
-                   subtext=tr("Кадр 1280×720 вместо 1792×1008. Это хак для Pixel 11 Pro",
-                              "1280×720 instead of 1792×1008. A workaround for the Pixel 11 Pro")),
-            Header(text=tr("Бесшовное переключение", "Seamless switching")),
-            Selector(key="dual_mode", default=DUAL_AS_APP,
-                     text=tr("Режим двух камер", "Two-camera mode"),
-                     items=[tr("Как в приложении", "As in the app"),
-                            tr("Выключено (одна камера)", "Off (single camera)"),
-                            tr("Всегда включено", "Always on")],
-                     subtext=tr("«Всегда включено» держит открытыми обе камеры: переключение без паузы, "
-                                "но если телефон этого не умеет, приложение останется на одной камере",
-                                "“Always on” keeps both cameras open: switching without a pause, "
-                                "but if the phone cannot do it the app falls back to a single camera")),
-            Header(text=tr("Запуск и запись", "Launch and recording")),
-            Switch(key="watchdog", default=True,
-                   text=tr("Перезапуск камеры", "Camera restart"),
-                   subtext=tr("Если она не открылась за 2 секунды или сломалась во время записи",
-                              "If it has not opened within 2 seconds or fails while recording")),
-            Switch(key="defer_sweep", default=True,
-                   text=tr("Без замираний раз в 10 секунд", "No freezes every 10 seconds"),
-                   subtext=tr("Пока камера открыта, уборка памяти плагинов ждёт, но не дольше 5 минут",
-                              "While the camera is open, plugin memory cleanup waits, but no longer than 5 minutes")),
-            Divider(text=tr("Работает только с Camera X: Настройки AyuGram или exteraGram → Чаты → Камера → "
-                            "Тип камеры",
-                            "Works only with Camera X: AyuGram or exteraGram Preferences → Chats → Camera → "
-                            "Camera Type")),
-            Text(text=tr("Скопировать журнал камеры", "Copy camera log"), icon="msg_copy",
-                 on_click=lambda *_: self.copy_journal()),
-        ]
-        hidden = {key for name, key in OPTIONAL.items() if key and name in self.absent}
-        return [x for x in items if getattr(x, "key", None) not in hidden]
+        if Switch is None:
+            self.log_msg("settings screen: ui.settings is not available in this app version")
+            return []
+        try:
+            rows = self.make_rows((
+                lambda: Header(text=tr("Фронтальная камера", "Front camera")),
+                lambda: Switch(key="front_no_60", default=True,
+                               text=tr("Без 60 FPS", "No 60 FPS"),
+                               subtext=tr("В 60 FPS кадр обрезан и лицо ближе. На основной камере 60 FPS останутся",
+                                          "60 FPS crops the frame, so your face looks closer. "
+                                          "The rear camera keeps 60 FPS")),
+                lambda: Switch(key="front_no_stab", default=False,
+                               text=tr("Без стабилизации", "No stabilization"),
+                               subtext=tr("Только для фронталки: если стабилизация на ней обрезает края кадра",
+                                          "Front camera only: in case stabilization crops the edges of its frame")),
+                lambda: Header(text=tr("Стабилизация", "Stabilization")),
+                lambda: Switch(key="force_stab", default=True,
+                               text=tr("Принудительная стабилизация (EIS)", "Force stabilization (EIS)"),
+                               subtext=tr("CameraX не включает её, если камера не умеет PREVIEW_STABILIZATION. "
+                                          "Плагин ставит обычный EIS через Camera2Interop — на фронталку и на основную",
+                                          "CameraX skips it unless the camera supports PREVIEW_STABILIZATION. "
+                                          "The plugin sets plain EIS through Camera2Interop on both cameras")),
+                lambda: Switch(key="ois", default=True,
+                               text=tr("Оптическая стабилизация (OIS)", "Optical stabilization (OIS)"),
+                               subtext=tr("Включается, только если камера её умеет",
+                                          "Applied only if the camera supports it")),
+                lambda: Header(text=tr("Основная камера", "Rear camera")),
+                lambda: Switch(key="tele_stop", default=False,
+                               text=tr("Кнопка телевика на 5× (Pixel)", "Telephoto button at 5× (Pixel)"),
+                               subtext=tr("Переписывает родные зум-стопы под Pixel 11 Pro. На Vivo не нужно: "
+                                          "с родными стопами телевик стоит на своём месте",
+                                          "Rewrites the native zoom stops for a Pixel 11 Pro. Not needed on Vivo: "
+                                          "with native stops the telephoto lens stays where the phone put it")),
+                lambda: Switch(key="uw_720p", default=False,
+                               text=tr("Плавный широкий угол в 60 FPS (Pixel)", "Smooth wide angle at 60 FPS (Pixel)"),
+                               subtext=tr("Кадр 1280×720 вместо 1792×1008. Это хак для Pixel 11 Pro",
+                                          "1280×720 instead of 1792×1008. A workaround for the Pixel 11 Pro")),
+                lambda: Header(text=tr("Бесшовное переключение", "Seamless switching")),
+                lambda: Switch(key="dual_force", default=False,
+                               text=tr("Всегда включать две камеры", "Always keep both cameras open"),
+                               subtext=tr("Переключение фронт ↔ тыл без паузы. Если телефон этого не умеет, "
+                                          "приложение само останется на одной камере",
+                                          "Front ↔ rear switching without a pause. If the phone cannot do it, "
+                                          "the app falls back to a single camera by itself")),
+                lambda: Header(text=tr("Запуск и запись", "Launch and recording")),
+                lambda: Switch(key="watchdog", default=True,
+                               text=tr("Перезапуск камеры", "Camera restart"),
+                               subtext=tr("Если она не открылась за 2 секунды или сломалась во время записи",
+                                          "If it has not opened within 2 seconds or fails while recording")),
+                lambda: Switch(key="defer_sweep", default=True,
+                               text=tr("Без замираний раз в 10 секунд", "No freezes every 10 seconds"),
+                               subtext=tr("Пока камера открыта, уборка памяти плагинов ждёт, но не дольше 5 минут",
+                                          "While the camera is open, plugin memory cleanup waits, "
+                                          "but no longer than 5 minutes")),
+                lambda: Divider(text=tr("Работает только с Camera X: Настройки → Чаты → Камера → Тип камеры",
+                                        "Works only with Camera X: Preferences → Chats → Camera → Camera Type")),
+                lambda: Text(text=tr("Скопировать журнал камеры", "Copy camera log"), icon="msg_copy",
+                             on_click=lambda *_: self.copy_journal()),
+                lambda: Text(text=tr("Скопировать сведения о камерах (зум, объективы)",
+                                     "Copy camera report (zoom, lenses)"), icon="msg_info",
+                             on_click=lambda *_: self.copy_camera_report()),
+            ))
+            hidden = {key for name, key in OPTIONAL.items() if key and name in self.absent}
+            return [x for x in rows if getattr(x, "key", None) not in hidden]
+        except Exception as e:
+            self.log_msg(f"settings screen: {e}")
+            return []
+
+    # ---------- сведения о камерах (для журнала и для правки телевика) ----------
+    def camera_type_name(self) -> str:
+        """Какой тип камеры выбран в приложении: CAMERA_X, CAMERA_2 и т. д."""
+        try:
+            return str(jclass(CONFIG).getCameraType().name())
+        except Exception:
+            return "unknown"
+
+    def camera_report(self) -> str:
+        """Строки о каждой камере телефона: линза, объективы, зум, стабилизация, физические id."""
+        lines = []
+        try:
+            manager = app_context().getSystemService("camera")
+            chars_cls = java_class(CAMERA_CHARS)
+            for cam_id in java_items(manager.getCameraIdList()):
+                try:
+                    chars = manager.getCameraCharacteristics(cam_id)
+                    parts = []
+                    facing = jnum(chars.get(chars_cls.LENS_FACING))
+                    parts.append("front" if facing == LENS_FACING_FRONT else "back")
+                    focals = [round(float(f), 2)
+                              for f in java_items(chars.get(chars_cls.LENS_INFO_AVAILABLE_FOCAL_LENGTHS))]
+                    if focals:
+                        parts.append("focal=" + "/".join(f"{f:g}" for f in focals))
+                    try:
+                        ratio = chars.get(chars_cls.CONTROL_ZOOM_RATIO_RANGE)
+                        parts.append(f"zoom={float(ratio.getLower()):.2f}-{float(ratio.getUpper()):.1f}x")
+                    except Exception:
+                        pass
+                    modes = int_list(chars.get(chars_cls.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES))
+                    parts.append("video_stab=" + ("on" if STAB_ON in modes else "-")
+                                 + ("/preview" if STAB_PREVIEW in modes else ""))
+                    ois = int_list(chars.get(chars_cls.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION))
+                    parts.append("ois=" + ("on" if OPTICAL_ON in ois else "-"))
+                    try:
+                        physical = [str(pid) for pid in java_items(chars.getPhysicalCameraIds())]
+                        if physical:
+                            parts.append("physical=" + ",".join(physical))
+                    except Exception:
+                        pass
+                    parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
+                    lines.append(f"camera {cam_id}: " + ", ".join(parts))
+                except Exception as e:
+                    lines.append(f"camera {cam_id}: {e}")
+        except Exception as e:
+            lines.append(f"cameras: {e}")
+        return " | ".join(lines) if lines else "cameras: not available"
+
+    def stab_key_available(self, chars) -> bool:
+        try:
+            keys = chars.getAvailableCaptureRequestKeys()
+            return keys is not None and keys.contains(java_class(CAPTURE_REQUEST).CONTROL_VIDEO_STABILIZATION_MODE)
+        except Exception:
+            return False
+
+    def copy_camera_report(self):
+        """Копирует сведения о камерах: линза, объективы, зум, стабилизация."""
+        try:
+            phone = f"{jclass('android.os.Build').MODEL}, Android {jclass('android.os.Build$VERSION').RELEASE}"
+        except Exception:
+            phone = "unknown phone"
+        report = (f"{__id__} {__version__}, {phone}\n"
+                  + f"camera type: {self.camera_type_name()}\n"
+                  + self.camera_report() + "\n\n"
+                  + "\n".join(self.journal))
+        copy_to_clipboard(report)
+        BulletinHelper.show_success(tr("Сведения о камерах скопированы", "Camera report copied"))
 
     # ---------- журнал ----------
     def log_msg(self, msg):

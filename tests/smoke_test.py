@@ -127,7 +127,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "1.3"
+    assert mod.__version__ == "1.4"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -144,7 +144,7 @@ def main():
         "ois": True,
         "tele_stop": False,
         "uw_720p": False,
-        "dual_mode": mod.DUAL_AS_APP,
+        "dual_force": False,
         "watchdog": True,
         "defer_sweep": True,
     }
@@ -158,8 +158,9 @@ def main():
     assert "tele_stop" not in hidden_keys
     assert "force_stab" in hidden_keys  # missing buildPreview must not hide the main fix
 
-    # dual mode: as in the app by default, not "always off"
+    # seamless switching: as in the app by default, not "always off"
     assert plugin.dual_mode() == mod.DUAL_AS_APP
+    assert plugin.dual_force() is False
 
     # watchdog / sweep paths with no camera open
     assert plugin.defer_sweep() is False
@@ -191,10 +192,12 @@ def main():
     assert "build" in names
     assert "isRoundDualAvailable" in names
     assert plugin.absent == ()
-    assert any("version 1.3" in line for line in plugin.journal)
+    assert any("version 1.4" in line for line in plugin.journal)
     assert any("stabilization forced via Camera2Interop" in line for line in plugin.journal)
     assert any("seamless switching as in the app" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
+    assert any("camera type:" in line for line in plugin.journal)
+    assert any("cameras:" in line or "camera " in line for line in plugin.journal)
 
     # the stabilization hook is a no-op when switched off
     plugin.settings = {"force_stab": False}
@@ -207,6 +210,20 @@ def main():
     plugin.clear_state()
     plugin.inject_stabilization(_Any())
     assert any("camera is not identified" in line for line in plugin.journal)
+
+    # one broken row must not kill the whole settings screen
+    plugin.clear_state()
+
+    def broken_row(*a, **kw):
+        raise TypeError("bad row")
+
+    plugin.make_rows((lambda: _Any(), broken_row, lambda: _Any()))
+    assert len(plugin.make_rows((lambda: _Any(), broken_row, lambda: _Any()))) == 2
+    assert any("settings row 1" in line for line in plugin.journal)
+
+    # camera report is a string even without Android
+    assert isinstance(plugin.camera_report(), str)
+    assert plugin.camera_type_name() == "unknown"
 
     print("smoke test: OK")
     print("\n".join(plugin.journal[:4]))
