@@ -147,7 +147,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "1.8"
+    assert mod.__version__ == "1.9"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -162,6 +162,7 @@ def main():
         "front_no_stab": False,
         "force_stab": True,
         "ois": True,
+        "req_stab": True,
         "tele_stop": False,
         "uw_720p": False,
         "dual_force": False,
@@ -202,6 +203,18 @@ def main():
     plugin.settings = {"force_stab": False}
     assert plugin.stab_over_dual() is False
     plugin.settings = {}
+
+    # capture-request keys: nothing injected while no round camera is being bound
+    plugin.clear_state()
+    plugin.req_off = False
+    assert plugin.inject_capture_keys(FakeParam(1, 2)) is None
+    assert plugin.journal == []
+    plugin.settings = {"req_stab": False, "force_stab": True}
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    assert plugin.inject_capture_keys(FakeParam(1, 2)) is None
+    assert plugin.journal == []  # the switch turns the request path off
+    plugin.settings = {}
+    plugin.clear_state()
 
     # watchdog / sweep paths with no camera open
     assert plugin.defer_sweep() is False
@@ -244,7 +257,7 @@ def main():
     assert ("android.hardware.camera2.CaptureRequest$Builder", "set", 2) in registered
     assert mod.CAPTURE_BUILDER == "android.hardware.camera2.CaptureRequest$Builder"
     assert plugin.absent == ()
-    assert any("version 1.8" in line for line in plugin.journal)
+    assert any("version 1.9" in line for line in plugin.journal)
     assert any("stabilization forced (CameraX native" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)
