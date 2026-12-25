@@ -1,5 +1,25 @@
 # Изменения
 
+## 1.7 — стабилизация против бесшовного режима
+
+Лог 1.6 с устройства: `stabilization: seamless mode has it off, the app disables it there`, дрожь
+осталась. Причина в самом приложении:
+`previewBuilder.setPreviewStabilizationEnabled(!isDualMode && enablePreviewStabilization)` —
+при двух открытых камерах стабилизация выключена при любых настройках.
+
+- **`stab_over_dual`** («Стабилизация важнее бесшовности», по умолчанию **вкл**): пока `force_stab`
+  включён, `DualAvailableHook` возвращает `isRoundDualAvailable()` → `false`, кружок открывает одну
+  камеру, и родная `PREVIEW_STABILIZATION` включается. Журнал: `stabilization: seamless switching is
+  off for the round camera (the app disables stabilization in that mode)`.
+- **`PreviewStabilizationHook` стал наблюдателем**: значение, которое передало приложение, не
+  подменяется (`the app asked for it on the rear camera` / `the app built the rear preview without it`).
+  Форс `true` ломал цепочку откатов `bindSingleUseCases()` — при неудаче камера не открылась бы.
+- `zoom stops (…, min 0.67x)` — третий аргумент `opticalZoomRatios` это **минимальный** зум, а не максимум.
+- Строка настроек в журнале: `stabilization forced (CameraX native, EIS as a fallback)`.
+- Смоук-тест: проверки `stab_over_dual` (хук возвращает `false`, выключается настройкой и при
+  `force_stab = false`), новые тексты журнала.
+- Версия 1.7.
+
 ## 1.6 — стабилизация через родной путь CameraX
 
 Лог 1.5 с устройства: `stabilization: Camera2Interop is not available, left as is` — в сборке

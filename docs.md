@@ -35,8 +35,14 @@
    `Camera2Interop$Extender` из плагина недоступен (`stabilization: EIS via Camera2Interop failed
    (<ошибка>)`), поэтому путь резервный.
 3. **Бесшовный режим** — приложение само вызывает `setPreviewStabilizationEnabled(!isDualMode && …)`,
-   и мы туда не вмешиваемся: форс в concurrent-сессии может уронить бесшовное переключение.
-   В журнале это `stabilization: seamless mode has it off, the app disables it there`.
+   то есть при двух камерах стабилизации нет вообще. Поэтому `stab_over_dual` (по умолчанию вкл)
+   заставляет `isRoundDualAvailable()` вернуть `false`: одна камера → путь №1 работает.
+   Иначе в журнале `stabilization: seamless mode has it off, the app disables it there`.
+
+Почему не форсим `setPreviewStabilizationEnabled`: в `bindSingleUseCases()` есть цепочка откатов,
+которая при неудаче собирает preview заново **без** стабилизации. Если подменять аргумент на `true`
+всегда, все откаты провалятся и камера не откроется. Поэтому хук только пишет, что попросило
+приложение.
 
 ## Как это устроено было задумано (Camera2Interop)
 

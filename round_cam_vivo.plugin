@@ -19,7 +19,7 @@ __description__ = (
     "open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "1.6"
+__version__ = "1.7"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -451,7 +451,7 @@ class PreviewStabilizationHook(MethodHook):
 
     def before_hooked_method(self, param):
         try:
-            self.plugin.force_preview_stabilization(param)
+            self.plugin.watch_preview_stabilization(param)
         except Exception as e:
             self.plugin.log_once("stab-preview", f"preview stabilization: {e}")
 
@@ -471,6 +471,11 @@ class DualAvailableHook(MethodHook):
             elif self.plugin.dual_force():
                 param.setResult(True)
                 self.plugin.log_once("dual-on", "seamless switching is forced on (plugin setting)")
+            elif self.plugin.stab_over_dual():
+                param.setResult(False)
+                self.plugin.log_once("dual-stab",
+                                     "stabilization: seamless switching is off for the round camera "
+                                     "(the app disables stabilization in that mode)")
         except Exception as e:
             self.plugin.log_once("dual-err", f"seamless switching: {e}")
 
@@ -623,11 +628,12 @@ class RoundCamVivoPlugin(BasePlugin):
                      f"{len(targets) - len(absent)} of {len(targets)}"
                      + (f", missing: {', '.join(absent)}" if absent else ""))
         self.log_msg("settings: stabilization "
-                     + ("forced via Camera2Interop" if self.get_setting("force_stab", True)
+                     + ("forced (CameraX native, EIS as a fallback)" if self.get_setting("force_stab", True)
                         else "as the app set it")
                      + ", seamless switching "
                      + ("always on" if self.dual_force() else
-                        "off" if self.dual_mode() == DUAL_OFF else "as in the app")
+                        "off" if self.dual_mode() == DUAL_OFF else
+                        "off while stabilization is on" if self.stab_over_dual() else "as in the app")
                      + ", zoom buttons "
                      + ("rewritten for Pixel" if self.get_setting("tele_stop", False) else "native"))
         self.log_msg("camera type: " + self.camera_type_name()
@@ -703,6 +709,16 @@ class RoundCamVivoPlugin(BasePlugin):
             return bool(value)
         return self.dual_mode() == DUAL_ON  # настройка из 1.3, если она уже сохранилась
 
+    def stab_over_dual(self) -> bool:
+        """Стабилизация важнее бесшовного переключения.
+
+        Приложение вызывает setPreviewStabilizationEnabled(!isDualMode && ...) — при двух открытых
+        камерах стабилизация выключена всегда. Поэтому при включённой стабилизации бесшовный
+        режим для кружка отключаем, иначе стабилизации не будет никогда."""
+        if not self.get_setting("force_stab", True):
+            return False
+        return bool(self.get_setting("stab_over_dual", True))
+
     def dual_mode(self) -> int:
         """0 — как в приложении, 1 — выключено, 2 — всегда включено (совместимость с 1.3)."""
         try:
@@ -759,13 +775,14 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "с родными стопами телевик стоит на своём месте",
                                           "Rewrites the native zoom stops for a Pixel 11 Pro. Not needed on Vivo: "
                                           "with native stops the telephoto lens stays where the phone put it")),
-                lambda: Text(text=tr("В бесшовном режиме стабилизации нет",
-                                     "Seamless mode has no stabilization"),
-                             subtext=tr("Это решение самого приложения: с двумя открытыми камерами она её гасит. "
-                                        "Если стабилизация важнее — в приложении выключите бесшовное переключение",
-                                        "That is the app's own choice: with two cameras open it disables "
-                                        "stabilization. If stabilization matters more, turn seamless switching "
-                                        "off in the app")),
+                lambda: Switch(key="stab_over_dual", default=True,
+                               text=tr("Стабилизация важнее бесшовности", "Stabilization over seamless"),
+                               subtext=tr("С двумя открытыми камерами приложение само выключает стабилизацию, "
+                                          "поэтому плагин оставляет кружку одну камеру. Выключите, если важнее "
+                                          "мгновенное переключение фронт ↔ тыл",
+                                          "With both cameras open the app disables stabilization itself, so the "
+                                          "plugin leaves the round camera a single one. Turn it off if instant "
+                                          "front ↔ rear switching matters more")),
                 lambda: Switch(key="uw_720p", default=False,
                                text=tr("Плавный широкий угол в 60 FPS (Pixel)", "Smooth wide angle at 60 FPS (Pixel)"),
                                subtext=tr("Кадр 1280×720 вместо 1792×1008. Это хак для Pixel 11 Pro",
@@ -1009,34 +1026,30 @@ class RoundCamVivoPlugin(BasePlugin):
             return True
         return False
 
-    def force_preview_stabilization(self, param):
-        """Preview.Builder.setPreviewStabilizationEnabled(true), если камера это умеет.
+    def watch_preview_stabilization(self, param):
+        """Preview.Builder.setPreviewStabilizationEnabled(...): только смотрим, что попросило приложение.
 
-        Родной путь CameraX: он сам добавит PREVIEW_STABILIZATION в запрос."""
-        if not self.get_setting("force_stab", True):
+        Само значение не подменяем. Если форсировать true в обход приложения, ломается его же
+        цепочка откатов в bindSingleUseCases(): она пробует открыть камеру без стабилизации,
+        и с нашим форсом все попытки провалились бы — камера не открылась бы вообще."""
+        try:
+            value = jbool(param.args[0])
+        except Exception:
             return
         session = self.session()
-        if session is not None and is_front(session) and self.get_setting("front_no_stab", False):
-            return
-        if self.stabilization_blocked_by_dual(session):
-            return
-        chars = self.camera_characteristics()
-        if chars is None:
-            self.log_once("stab-cam", "stabilization: camera is not identified, left as the app set it")
-            return
-        facing = self.facing_name(chars, session)
-        mode = self.stab_mode(chars)
-        if mode is None or mode[0] != STAB_PREVIEW:
-            self.log_once(f"stab-no-preview-{facing}",
-                          f"stabilization: {facing} camera has no preview stabilization, EIS is next")
-            return
-        try:
-            param.args[0] = static_field("java.lang.Boolean", "TRUE")
-        except Exception:
-            param.args[0] = True
-        self.log_once(f"stab-preview-{facing}", f"stabilization: {facing} camera, PREVIEW_STABILIZATION on")
-        if self.ctx:
-            self.ctx[-1]["applied"].add("stabilization PREVIEW_STABILIZATION")
+        faces = self.facing_name(None, session)
+        if value:
+            self.log_once(f"stab-app-on-{faces}", f"stabilization: the app asked for it on the {faces} camera")
+            if self.ctx:
+                self.ctx[-1]["applied"].add("stabilization by the app")
+        else:
+            chars = self.camera_characteristics()
+            mode = self.stab_mode(chars) if chars is not None else None
+            hint = ""
+            if mode is None or mode[0] != STAB_PREVIEW:
+                hint = " (the camera has no preview stabilization)"
+            self.log_once(f"stab-app-off-{faces}-{bool(mode)}",
+                          f"stabilization: the app built the {faces} preview without it{hint}")
 
     def stab_mode(self, chars):
         """(значение, имя) режима стабилизации для этой камеры или None, если она её не умеет."""
@@ -1184,7 +1197,7 @@ class RoundCamVivoPlugin(BasePlugin):
                     pass
                 if max_zoom is not None:
                     try:
-                        where += f", max {float(max_zoom):g}x"
+                        where += f", min {float(max_zoom):g}x"
                     except Exception:
                         pass
                 where += ")"

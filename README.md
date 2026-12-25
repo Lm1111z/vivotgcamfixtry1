@@ -1,4 +1,4 @@
-# Round Cam Fix (Vivo) 1.6 — камера кружков для Vivo X300
+# Round Cam Fix (Vivo) 1.7 — камера кружков для Vivo X300
 
 Плагин для **AyuGram / exteraGram** (движок плагинов, клиент ≥ 13.1.1), который правит съёмку
 кружков в режиме **Camera X**. Это исправленная версия плагина **Round Cam Fix (Pixel) 1.2**
@@ -15,6 +15,28 @@
    раз в 10 секунд, отключённые 60 FPS на фронталке.
 
 ---
+
+## Что нового в 1.7 (после 1.6)
+
+Лог 1.6 показал: `stabilization: seamless mode has it off, the app disables it there`.
+В исходниках приложения это видно строкой `previewBuilder.setPreviewStabilizationEnabled(!isDualMode && enablePreviewStabilization)` —
+**в бесшовном режиме стабилизация выключена всегда**, поэтому дрожь и оставалась.
+
+1. **Новый переключатель «Стабилизация важнее бесшовности»** (включён по умолчанию). Пока
+   стабилизация включена, плагин отвечает приложению, что бесшовный режим недоступен
+   (`CameraXSession.isRoundDualAvailable()` → `false`). Кружок открывает одну камеру — и приложение
+   включает родную `PREVIEW_STABILIZATION`. В журнале: `stabilization: seamless switching is off for
+   the round camera`. Если важнее мгновенное переключение фронт ↔ тыл — выключите этот пункт.
+2. **Плагин больше не подменяет `setPreviewStabilizationEnabled`** — только смотрит, что попросило
+   приложение (`the app asked for it on the rear camera` / `the app built the rear preview without it`).
+   Форс в обход приложения ломал его же цепочку откатов: при неудаче камера не открылась бы вовсе.
+3. Журнал: `zoom stops (camera 0, rear, min 0.67x): 0.7×, 1×, 3×` — третьим аргументом приложение
+   передаёт **минимальный** зум, а не максимальный.
+4. Строка в журнале о настройках теперь честная: `settings: stabilization forced (CameraX native,
+   EIS as a fallback), seamless switching off while stabilization is on, zoom buttons native`.
+
+Зум-кнопки: на Vivo приложение само показывает **0.6 / 1 / 3 / 6**, поэтому «Кнопка телевика на 5×»
+остаётся выключенной — она нужна только Pixel.
 
 ## Что нового в 1.6 (после 1.5)
 
@@ -82,7 +104,7 @@
    https://github.com/Lm1111z/vivotgcamfixtry1
    ```
 
-4. Установите **Round Cam Fix (Vivo) 1.6** и включите его.
+4. Установите **Round Cam Fix (Vivo) 1.7** и включите его.
 5. Проверьте: Настройки → **Чаты → Камера → Тип камеры: Camera X**.
 
 В самом плагине всё уже настроено под Vivo — трогать тумблеры не нужно.
@@ -125,8 +147,9 @@
 - **не должно быть** `seamless switching is off` — если вы не выбрали режим «Выключено»;
 - `memory cleanup waits while the camera is open` — это **норма**, так и задумано;
 - `camera type: CAMERA_X` — выбран правильный тип камеры (любой другой = плагин не работает);
-- `stabilization: rear camera, PREVIEW_STABILIZATION on` и `stabilization on` в строке
-  открытия — стаба встала; `stabilization: seamless mode has it off…` — вы в бесшовном режиме;
+- `stabilization: the app asked for it on the rear camera` — стабилизация включена приложением
+  по нашей подсказке (родной путь CameraX);
+- `stabilization: seamless switching is off for the round camera` — бесшовный режим снят ради стабилизации;
 - `zoom stops (camera 0): …` — какие кнопки зума строит приложение;
 - `camera 0: back, focal=…, zoom=1.00-…x, video_stab=on, ois=on` — что телефон умеет.
 
