@@ -1,0 +1,104 @@
+# Техническое описание (для разработчика)
+
+Плагин написан под движок плагинов exteraGram / AyuGram (Python 3.11 через Chaquopy,
+`BasePlugin` + Xposed-подобные `MethodHook`). Проверено по исходникам
+[`exteraSquad/exteraGram`](https://github.com/exteraSquad/exteraGram):
+`TMessagesProj/src/main/java/com/exteragram/messenger/camera/CameraXSession.java`,
+`org/telegram/ui/Components/InstantCameraView.java`, `com/exteragram/messenger/ExteraConfig.kt`.
+
+## Карта перехватов
+
+| Класс | Метод | Зачем |
+|---|---|---|
+| `CameraXSession` | `rebindCamera()` | начало/конец открытия камеры → журнал, watchdog |
+| `CameraXSession` | `buildPreview(CameraSelector, boolean, Range, boolean)` | запомнить, для какой камеры собирается превью |
+| `androidx.camera.core.Preview$Builder` | `build()` | **главное:** добавить стабилизацию через `Camera2Interop.Extender` |
+| `CameraXSession` | `isRoundDualAvailable(Context)` | бесшовное переключение: как в приложении / выкл / вкл |
+| `ExteraConfig` | `getExtendedFramesPerSecond()` | 60 FPS на фронталке (по умолчанию гасим) |
+| `ExteraConfig` | `getCameraStabilization()` | тумблер «Без стабилизации» для фронталки |
+| `InstantCameraView` | `resolveEncoderFrameRate()` | частота записи кружка |
+| `CameraXSession` | `sortRoundPreviewSizes(List, Size, Set)` | хак 1280×720 для ширика (выключен) |
+| `CameraLensStops` | `opticalZoomRatios(Context, String, float)` | переписывание зум-стопов под Pixel (выключено; в новых сборках метода нет) |
+| `com.chaquo.python.PyObject` | `sweepNative()` | не давать уборке памяти плагинов замирать при записи |
+
+Отсутствующие в конкретной сборке методы просто пропускаются (`find_method` → `None`),
+плагин не падает; `OPTIONAL` скрывает выключатель, который без этого метода не работает.
+
+## Стабилизация: почему Camera2Interop
+
+В `CameraXSession` стабилизация включается так:
+
+```java
+boolean stabilizationEnabled = ExteraConfig.getCameraStabilization()
+        && isPreviewStabilizationSupported(cameraSelector);   // Preview.getPreviewCapabilities(...)
+previewUseCase = buildPreview(cameraSelector, stabilizationEnabled, ...);
+...
+previewBuilder.setPreviewStabilizationEnabled(!isDualMode && enablePreviewStabilization);
+```
+
+`isStabilizationSupported()` истинно только когда камера заявляет
+`CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION` (Android 13+). Vivo его не заявляет,
+но умеет обычный EIS — режим `CONTROL_VIDEO_STABILIZATION_MODE_ON`, который и работал на Camera2
+(`RoundVideoCamera2Helper.applyStabilization`). Отсюда решение: дописать ключи Camera2 в
+билдер превью сами.
+
+Как это делается (по шагам, всё под `try/except`):
+
+1. `buildPreview(...)` запоминает `CameraSelector` (`PreviewSelectorHook`).
+2. В `Preview$Builder.build()` (`StabilizationHook`, `before_hooked_method`) вызывается
+   `inject_stabilization(builder)`:
+   - `selector.filter(provider.getAvailableCameraInfos())` → точная `CameraInfo`;
+     через `Camera2CameraInfo.from(info).getCameraId()` + `CameraManager` берём
+     `CameraCharacteristics` **именно этой** камеры (фолбэк — поиск по `LENS_FACING`);
+   - проверяем `getAvailableCaptureRequestKeys().contains(CONTROL_VIDEO_STABILIZATION_MODE)`
+     и `CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES` → выбираем `PREVIEW_STABILIZATION` (API 33+)
+     или `ON`; не поддерживается — **ничего не ставим** и пишем в журнал;
+   - `Camera2Interop.Extender(builder).setCaptureRequestOption(...)`;
+   - то же для `LENS_OPTICAL_STABILIZATION_MODE_ON`, если в
+     `LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION` есть `ON` (тумблер `ois`).
+3. Опции Camera2 действуют на всю capture-сессию, поэтому попадают и в запись.
+
+Почему это безопасно:
+
+- ключи не ставятся, если их нет в списке доступных (иначе capture-сессия упала бы с
+  `IllegalArgumentException` — это единственный реальный способ «уронить» камеру);
+- если камеру не удалось опознать — ничего не ставим;
+- камера не открылась — сработает watchdog 1.2 (перепуск `rebindCamera`), а тумблер
+  `force_stab` полностью выключает вмешательство.
+
+## Бесшовное переключение
+
+`InstantCameraView` берёт возможность из `CameraXSession.isRoundDualAvailable(context)`, а та
+требует `SharedConfig.getDevicePerformanceClass() >= AVERAGE`, `allowPreparingHevcPlayers()` и
+поддержки concurrent front+back камер. Настройка `dual_mode` (Selector):
+
+* `0` — как в приложении (по умолчанию, ничего не подменяем);
+* `1` — всегда `false` (поведение Pixel-версии);
+* `2` — всегда `true`. Если телефон не умеет concurrent-пару, `bindDualUseCases()` упадёт в
+  `tryBindConcurrentCameras`, вернёт `null` и приложение само откатится на одну камеру — то есть
+  форс не ломает камеру, просто не даёт эффекта.
+
+## Настройки и дефолты под Vivo
+
+| key | тип | дефолт | смысл |
+|---|---|---|---|
+| `front_no_60` | Switch | `true` | гасит 60 FPS на фронталке (в 60 FPS кадр обрезан) |
+| `front_no_stab` | Switch | **`false`** | «без стабилизации» только для фронталки (в 1.2 было `true`) |
+| `force_stab` | Switch | `true` | стабилизация через Camera2Interop (новое) |
+| `ois` | Switch | `true` | оптическая стабилизация, если камера умеет (новое) |
+| `tele_stop` | Switch | **`false`** | переписывание зум-стопов под Pixel (в 1.2 было `true`) |
+| `uw_720p` | Switch | **`false`** | кадр 1280×720 для ширика (в 1.2 было `true`) |
+| `dual_mode` | Selector | `0` | 0 — как в приложении, 1 — выкл, 2 — всегда вкл (заменил `single_cam`) |
+| `watchdog` | Switch | `true` | автоперезапуск камеры |
+| `defer_sweep` | Switch | `true` | без замираний раз в 10 секунд |
+
+## Сборка индекса и тесты
+
+```bash
+python3 tools/build_index.py     # пересобрать extera-plugins.json (sha256 + size обязательны)
+python3 tests/smoke_test.py      # логика плагина на заглушках Java/SDK
+ruff check --line-length 130 round_cam_vivo.plugin
+```
+
+Приложение требует в индексе `schema >= 1`, `sha256` (64 hex), `size > 0` и `file`;
+имя файла индекса — `extera-plugins.json` в корне репозитория (`GitPluginRepository.kt`).

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "Vivo Round Cam Fix",
+  "description": "Плагины для exteraGram / AyuGram: камера кружков на Vivo X300 и других телефонах на Camera X.",
+  "homepage": "https://github.com/Lm1111z/vivotgcamfixtry1",
+  "plugins": [
+    {
+      "id": "round_cam_vivo",
+      "name": "Round Cam Fix (Vivo)",
+      "version": "1.3",
+      "file": "round_cam_vivo.plugin",
+      "sha256": "ef23f153f18a9d4d96e070a08acf493f386bd65ee2d2cb776243c2aa65b5863b",
+      "size": 43474,
+      "description": "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X: стабилизация включается принудительно через Camera2Interop (EIS и OIS, обе камеры), бесшовное переключение камер больше не выключается, кнопки зума остаются родными (телевик на своём месте), не открывшаяся камера перезапускается сама, запись не замирает раз в 10 секунд. Это правка плагина Round Cam Fix (Pixel) 1.2 для Vivo X300 (V2509A, Android 17). Как включить: Настройки AyuGram или exteraGram → Чаты → Камера → Тип камеры: Camera X, в плагине всё уже включено.\n\nEN: Video message camera fix for Vivo X300 and other Camera X phones: stabilization is forced on through Camera2Interop (EIS and OIS, both cameras), seamless camera switching is no longer disabled, the zoom buttons stay native (the telephoto lens sits where the phone put it), a camera that failed to open restarts by itself, recording does not freeze every 10 seconds. A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300 (V2509A, Android 17). How to enable: AyuGram or exteraGram Preferences → Chats → Camera → Camera Type: Camera X, everything in the plugin is already on.",
+      "author": "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300",
+      "category": [
+        "media"
+      ],
+      "updated_at": "2026-12-25T11:25:40Z",
+      "app_version": ">=13.1.1"
+    }
+  ]
+}

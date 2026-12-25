@@ -1,0 +1,921 @@
+__id__ = "round_cam_vivo"
+__name__ = "Round Cam Fix (Vivo)"
+__description__ = (
+    "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X: "
+    "стабилизация включается принудительно через Camera2Interop (EIS и OIS, обе камеры), "
+    "бесшовное переключение камер больше не выключается, кнопки зума остаются родными "
+    "(телевик на своём месте), не открывшаяся камера перезапускается сама, запись не "
+    "замирает раз в 10 секунд. Это правка плагина Round Cam Fix (Pixel) 1.2 для Vivo X300 "
+    "(V2509A, Android 17). Как включить: Настройки AyuGram или exteraGram → Чаты → Камера → "
+    "Тип камеры: Camera X, в плагине всё уже включено.\n\n"
+    "EN: Video message camera fix for Vivo X300 and other Camera X phones: stabilization is "
+    "forced on through Camera2Interop (EIS and OIS, both cameras), seamless camera switching "
+    "is no longer disabled, the zoom buttons stay native (the telephoto lens sits where the "
+    "phone put it), a camera that failed to open restarts by itself, recording does not freeze "
+    "every 10 seconds. A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300 (V2509A, "
+    "Android 17). How to enable: AyuGram or exteraGram Preferences → Chats → Camera → "
+    "Camera Type: Camera X, everything in the plugin is already on."
+)
+__author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
+__version__ = "1.3"
+__min_version__ = "13.1.1"
+__category__ = ["media"]
+
+import time
+from datetime import datetime
+
+from android_utils import copy_to_clipboard, run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from java import jarray, jclass, jfloat, jint
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Selector, Switch, Text
+
+SESSION = "com.exteragram.messenger.camera.CameraXSession"
+ROUND_VIEW = "org.telegram.ui.Components.InstantCameraView"
+CONFIG = "com.exteragram.messenger.ExteraConfig"
+LENS_STOPS = "com.exteragram.messenger.camera.CameraLensStops"
+PYOBJECT = "com.chaquo.python.PyObject"
+
+# Стабилизация: билдер превью CameraX и мост к Camera2.
+PREVIEW_BUILDER = "androidx.camera.core.Preview$Builder"
+EXTENDABLE_BUILDER = "androidx.camera.core.ExtendableBuilder"
+CAMERA2_INTEROP = "androidx.camera.camera2.interop.Camera2Interop$Extender"
+CAMERA2_INFO = "androidx.camera.camera2.interop.Camera2CameraInfo"
+CAMERA_CHARS = "android.hardware.camera2.CameraCharacteristics"
+CAPTURE_REQUEST = "android.hardware.camera2.CaptureRequest"
+
+LENS_FACING_FRONT = 1
+LENS_FACING_BACK = 0
+STAB_ON = 1                     # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+STAB_PREVIEW = 2                # ..._MODE_PREVIEW_STABILIZATION, с Android 13
+OPTICAL_ON = 1                  # CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+SDK_TIRAMISU = 33
+
+POLL_START_MS = 250          # опрос, пока камера открывается
+POLL_WATCH_MS = 500          # опрос, пока камера работает
+POLL_ERRORS = 5              # столько ошибок опроса подряд — перестаём наблюдать
+START_TIMEOUT = 2.0          # с: камера не открылась — перезапуск
+ERROR_GRACE_START = 0.5      # с: камера закрылась с ошибкой при открытии — перезапуск
+ERROR_GRACE_WATCH = 2.0      # с: камера закрылась с ошибкой во время записи — перезапуск
+REOPEN_GRACE_WATCH = 5.0     # с: CameraX сама переоткрывает камеру — ждём дольше, потом перезапуск
+MAX_RETRIES = 2              # перезапусков подряд, потом ждём до следующего успешного открытия
+WATCH_LIMIT = 300            # с: дольше одну камеру не наблюдаем
+SWEEP_DEFER_LIMIT = 300      # с: дольше уборку памяти подряд не откладываем
+UW_PREVIEW = (1280, 720)     # ширик в 60 FPS: с кадром 1792×1008 Pixel 11 Pro теряет 4–8 кадров в секунду
+JOURNAL_LINES = 200
+
+ERR_NAMES = {
+    1: "too many cameras open",
+    2: "camera in use",
+    3: "failure, CameraX is recovering",
+    4: "stream configuration error",
+    5: "camera disabled",
+    6: "fatal error",
+    7: "Do Not Disturb mode",
+}
+BUSY_ERRORS = (1, 2, 3)      # CameraX сама повторит открытие, когда камера освободится
+HOPELESS_ERRORS = (5, 7)     # перезапуск не поможет: камера запрещена системой
+
+# Чего может не быть в другой версии приложения и какой выключатель тогда скрыть.
+# Остальные функции от этого не зависят; None — просто пропустить хук.
+OPTIONAL = {
+    "opticalZoomRatios": "tele_stop",
+    "sweepNative": "defer_sweep",
+    "build": "force_stab",
+    "buildPreview": None,
+}
+
+DUAL_AS_APP, DUAL_OFF, DUAL_ON = 0, 1, 2
+
+
+def now():
+    return time.monotonic()
+
+
+def tr(ru, en):
+    """Текст на языке приложения: по-русски или по-английски. Журнал всегда на английском."""
+    try:
+        locale = jclass("org.telegram.messenger.LocaleController").getInstance().getCurrentLocale()
+        return ru if str(locale.getLanguage()) == "ru" else en
+    except Exception:
+        return en
+
+
+# ---------- закрытые поля и методы приложения ----------
+_class_cache = {}
+_field_cache = {}
+
+
+def app_context():
+    return jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+
+
+def java_class(name):
+    k = _class_cache.get(name)
+    if k is None:
+        k = jclass("java.lang.Class").forName(name, False, app_context().getClassLoader())
+        _class_cache[name] = k
+    return k
+
+
+def find_method(cls_name, method_name, nparams=0):
+    try:
+        for m in java_class(cls_name).getDeclaredMethods():
+            if m.getName() == method_name and m.getParameterCount() == nparams:
+                m.setAccessible(True)
+                return m
+    except Exception:
+        pass
+    return None
+
+
+def invoke_no_args(method, obj):
+    try:
+        return method.invoke(obj)
+    except TypeError:
+        return method.invoke(obj, jarray(jclass("java.lang.Object"))([]))
+
+
+def get_field(obj, name):
+    k = obj.getClass()
+    key = (k.getName(), name)
+    f = _field_cache.get(key)
+    if f is None:
+        while k is not None and f is None:
+            try:
+                f = k.getDeclaredField(name)
+            except Exception:
+                k = k.getSuperclass()
+        if f is None:
+            raise AttributeError(name)
+        f.setAccessible(True)
+        _field_cache[key] = f
+    return f.get(obj)
+
+
+def jbool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    try:
+        return bool(value.booleanValue())
+    except Exception:
+        return bool(value)
+
+
+def jnum(v) -> int:
+    try:
+        return int(v)
+    except Exception:
+        return int(v.intValue())
+
+
+def sdk_int() -> int:
+    try:
+        return jnum(jclass("android.os.Build$VERSION").SDK_INT)
+    except Exception:
+        return 0
+
+
+def java_items(value) -> list:
+    """Java-массив → список объектов."""
+    out = []
+    if value is None:
+        return out
+    try:
+        array = jclass("java.lang.reflect.Array")
+        for i in range(array.getLength(value)):
+            out.append(array.get(value, i))
+    except Exception:
+        pass
+    return out
+
+
+def int_list(value) -> list:
+    """Java int[] → список int."""
+    return [jnum(v) for v in java_items(value)]
+
+
+def boxed(value):
+    """int для setCaptureRequestOption(Key<T>, T): параметр объявлен как Object."""
+    try:
+        return jclass("java.lang.Integer").valueOf(jnum(value))
+    except Exception:
+        return jint(jnum(value))
+
+
+def camera2_extender(builder):
+    """Camera2Interop.Extender поверх билдера CameraX: даёт доступ к ключам Camera2."""
+    try:
+        extender = java_class(CAMERA2_INTEROP)
+    except Exception:
+        return None
+    try:
+        return extender(builder)
+    except Exception:
+        pass
+    try:
+        ctor = extender.getDeclaredConstructor(java_class(EXTENDABLE_BUILDER))
+        ctor.setAccessible(True)
+        return ctor.newInstance(builder)
+    except Exception:
+        return None
+
+
+def set_request_option(extender, key, value) -> bool:
+    try:
+        extender.setCaptureRequestOption(key, boxed(value))
+        return True
+    except Exception:
+        return False
+
+
+# ---------- состояние камеры ----------
+def is_dual(session) -> bool:
+    """Бесшовный режим приложения: открыты обе камеры. В него плагин не вмешивается."""
+    return jbool(get_field(session, "isDualMode"))
+
+
+def is_front(session) -> bool:
+    return jbool(get_field(session, "isFrontface"))
+
+
+def is_closed(session) -> bool:
+    lifecycle = get_field(session, "lifecycle")
+    return lifecycle is None or lifecycle.getLifecycle().getCurrentState().name() == "DESTROYED"
+
+
+def cam_state(cam):
+    """(тип, код ошибки, описание) состояния камеры CameraX."""
+    if cam is None:
+        return None, None, "camera is not bound"
+    st = cam.getCameraInfo().getCameraState().getValue()
+    if st is None:
+        return None, None, "state is unknown"
+    kind = st.getType().name()
+    err = st.getError()
+    if err is None:
+        return kind, None, kind
+    code = err.getCode()
+    return kind, code, f"{kind}, error {code} ({ERR_NAMES.get(code, '?')})"
+
+
+def is_broken(kind, err) -> bool:
+    """Камера закрыта или сломана, и сама CameraX её не переоткроет."""
+    if kind is None or kind == "CLOSED":
+        return True
+    return err is not None and err not in BUSY_ERRORS
+
+
+def hal_ready() -> bool:
+    """Камеры видны системе. Когда падает системный модуль камеры, список пустеет на несколько секунд."""
+    try:
+        return len(java_items(app_context().getSystemService("camera").getCameraIdList())) > 0
+    except Exception:
+        return True
+
+
+# ---------- перехваты ----------
+class RebindHook(MethodHook):
+    """CameraXSession.rebindCamera(): открытие камеры, переключение и перезапуск."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        self.plugin.bind_begin(param.thisObject)
+
+    def after_hooked_method(self, param):
+        self.plugin.bind_end(param.thisObject)
+
+
+class ConfigGetterHook(MethodHook):
+    """Настройки «60 FPS» и «Стабилизация»: пока открывается фронталка, отвечаем «выключено».
+    В остальное время, в том числе на экране настроек, приложение видит настоящее значение."""
+
+    def __init__(self, plugin, key, label, default):
+        self.plugin = plugin
+        self.key = key
+        self.label = label
+        self.default = default
+
+    def before_hooked_method(self, param):
+        try:
+            if not self.plugin.ctx:
+                return
+            c = self.plugin.ctx[-1]
+            if is_front(c["s"]) and not is_dual(c["s"]) and self.plugin.get_setting(self.key, self.default):
+                param.setResult(False)
+                c["applied"].add(self.label)
+        except Exception as e:
+            self.plugin.log_once(self.key, f"{self.label}: {e}")
+
+
+class DualAvailableHook(MethodHook):
+    """CameraXSession.isRoundDualAvailable(Context): можно ли открыть обе камеры сразу.
+    Как в приложении, всегда выключено или всегда включено — по настройке."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            mode = self.plugin.dual_mode()
+            if mode == DUAL_OFF:
+                param.setResult(False)
+                self.plugin.log_once("dual-off", "seamless switching is off (plugin setting)")
+            elif mode == DUAL_ON:
+                param.setResult(True)
+                self.plugin.log_once("dual-on", "seamless switching is on (plugin setting)")
+        except Exception as e:
+            self.plugin.log_once("dual-err", f"seamless switching: {e}")
+
+
+class EncoderFpsHook(MethodHook):
+    """InstantCameraView.resolveEncoderFrameRate(): частота кружка в момент старта записи."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            fps = self.plugin.encoder_fps(param.thisObject)
+            if fps:
+                param.setResult(jint(fps))
+        except Exception as e:
+            self.plugin.log_once("encoder", f"recording frame rate: {e}")
+
+
+class PreviewSizesHook(MethodHook):
+    """CameraXSession.sortRoundPreviewSizes(sizes, aspect, sixtyFpsSizes): порядок размеров кадра."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            res = self.plugin.preview_sizes(param.args[2], param.getResult())
+            if res is not None:
+                param.setResult(res)
+        except Exception as e:
+            self.plugin.log_once("sizes", f"frame size: {e}")
+
+
+class LensStopsHook(MethodHook):
+    """CameraLensStops.opticalZoomRatios(Context, id, max): по каким зумам ставить кнопки модулей."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            res = self.plugin.lens_stops(param.getResult())
+            if res is not None:
+                param.setResult(res)
+        except Exception as e:
+            self.plugin.log_once("stops-err", f"zoom buttons: {e}")
+
+
+class SweepHook(MethodHook):
+    """PyObject.sweepNative(): раз в 10 с приложение убирает память плагинов и на 0,1–0,2 с
+    останавливает Python. Потоки записи кружка в это время ждут, и кружок теряет кадры."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if self.plugin.defer_sweep():
+                param.setResult(None)
+        except Exception as e:
+            self.plugin.log_once("sweep", f"memory cleanup: {e}")
+
+
+class PreviewSelectorHook(MethodHook):
+    """CameraXSession.buildPreview(selector, ...): запоминаем, для какой камеры собирается превью."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.plugin.remember_selector(param.args[0])
+        except Exception:
+            pass
+
+
+class StabilizationHook(MethodHook):
+    """Preview.Builder.build(): перед сборкой превью дописываем стабилизацию в Camera2Interop.
+
+    CameraX включает стабилизацию только если камера умеет PREVIEW_STABILIZATION, а на Vivo
+    её нет — зато есть обычный EIS (режим ON). Ключи Camera2 применяются ко всей сессии,
+    поэтому стабилизация работает и на фронтальной, и на основной камере."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.plugin.inject_stabilization(param.thisObject)
+        except Exception as e:
+            self.plugin.log_once("stab-err", f"stabilization: {e}")
+
+
+class RoundCamVivoPlugin(BasePlugin):
+    hook_refs = ()
+    absent = ()
+    journal = ()
+
+    # ---------- включение и выключение ----------
+    def clear_state(self):
+        self.ctx = []             # камеры, которые открываются прямо сейчас
+        self.active = None        # последняя открытая камера
+        self.tracked = {}         # камеры под наблюдением
+        self.cam_count = 0        # сколько их было, для номера в журнале
+        self.sweep_since = None
+        self.journal = []
+        self.logged_once = set()
+        self.selector = None      # камера, для которой собирается превью
+        self.selector_at = 0.0
+        self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
+
+    def on_plugin_load(self):
+        self.clear_state()
+        targets = (
+            (SESSION, "rebindCamera", 0, RebindHook(self)),
+            (CONFIG, "getExtendedFramesPerSecond", 0,
+             ConfigGetterHook(self, "front_no_60", "60 FPS off", True)),
+            (CONFIG, "getCameraStabilization", 0,
+             ConfigGetterHook(self, "front_no_stab", "stabilization off", False)),
+            (SESSION, "isRoundDualAvailable", 1, DualAvailableHook(self)),
+            (SESSION, "buildPreview", 4, PreviewSelectorHook(self)),
+            (PREVIEW_BUILDER, "build", 0, StabilizationHook(self)),
+            (ROUND_VIEW, "resolveEncoderFrameRate", 0, EncoderFpsHook(self)),
+            (SESSION, "sortRoundPreviewSizes", 3, PreviewSizesHook(self)),
+            (LENS_STOPS, "opticalZoomRatios", 3, LensStopsHook(self)),
+            (PYOBJECT, "sweepNative", 0, SweepHook(self)),
+        )
+        refs, absent = [], []
+        for cls, name, nparams, hook in targets:
+            ref = None
+            try:
+                method = find_method(cls, name, nparams)
+                ref = self.hook_method(method, hook) if method is not None else None
+            except Exception as e:
+                self.log_msg(f"{name}: {e}")
+            if ref is None:
+                absent.append(name)
+            else:
+                refs.append(ref)
+        self.hook_refs, self.absent = tuple(refs), tuple(absent)
+        self.log_msg(f"=== {datetime.now():%d.%m.%Y} version {__version__}, hooks "
+                     f"{len(targets) - len(absent)} of {len(targets)}"
+                     + (f", missing: {', '.join(absent)}" if absent else ""))
+        dual = self.dual_mode()
+        self.log_msg("settings: stabilization "
+                     + ("forced via Camera2Interop" if self.get_setting("force_stab", True)
+                        else "as the app set it")
+                     + ", seamless switching "
+                     + ("on" if dual == DUAL_ON else "off" if dual == DUAL_OFF else "as in the app")
+                     + ", zoom buttons "
+                     + ("rewritten for Pixel" if self.get_setting("tele_stop", False) else "native"))
+        if any(name not in OPTIONAL for name in absent):
+            try:
+                BulletinHelper.show_error(tr("Round Cam Fix (Vivo) не подходит к этой версии приложения",
+                                             "Round Cam Fix (Vivo) does not support this app version"))
+            except Exception:
+                pass
+
+    def on_plugin_unload(self):
+        for ref in self.hook_refs:
+            try:
+                self.unhook_method(ref)
+            except Exception:
+                pass
+        # отложенные опросы не найдут своей камеры и остановятся
+        self.hook_refs = ()
+        self.clear_state()
+        _class_cache.clear()
+        _field_cache.clear()
+
+    # ---------- настройки ----------
+    def dual_mode(self) -> int:
+        try:
+            return int(self.get_setting("dual_mode", DUAL_AS_APP))
+        except Exception:
+            return DUAL_AS_APP
+
+    def create_settings(self):
+        items = [
+            Header(text=tr("Фронтальная камера", "Front camera")),
+            Switch(key="front_no_60", default=True,
+                   text=tr("Без 60 FPS", "No 60 FPS"),
+                   subtext=tr("В 60 FPS кадр обрезан и лицо ближе. На основной камере 60 FPS останутся",
+                              "60 FPS crops the frame, so your face looks closer. The rear camera keeps 60 FPS")),
+            Switch(key="front_no_stab", default=False,
+                   text=tr("Без стабилизации", "No stabilization"),
+                   subtext=tr("Только для фронталки: если стабилизация на ней обрезает края кадра",
+                              "Front camera only: in case stabilization crops the edges of its frame")),
+            Header(text=tr("Стабилизация", "Stabilization")),
+            Switch(key="force_stab", default=True,
+                   text=tr("Включить стабилизацию принудительно", "Force stabilization on"),
+                   subtext=tr("CameraX не включает её, если камера не умеет PREVIEW_STABILIZATION. "
+                              "Плагин ставит обычный EIS через Camera2Interop — и на фронталку, и на основную",
+                              "CameraX skips it unless the camera supports PREVIEW_STABILIZATION. "
+                              "The plugin sets plain EIS through Camera2Interop on both cameras")),
+            Switch(key="ois", default=True,
+                   text=tr("Оптическая стабилизация (OIS)", "Optical stabilization (OIS)"),
+                   subtext=tr("Включается, только если камера её умеет", "Applied only if the camera supports it")),
+            Header(text=tr("Основная камера", "Rear camera")),
+            Switch(key="tele_stop", default=False,
+                   text=tr("Кнопка телевика на 5× (Pixel)", "Telephoto button at 5× (Pixel)"),
+                   subtext=tr("Переписывает родные зум-стопы под Pixel 11 Pro. На Vivo не нужно: "
+                              "с родными стопами телевик стоит на своём месте",
+                              "Rewrites the native zoom stops for a Pixel 11 Pro. Not needed on Vivo: "
+                              "with native stops the telephoto lens stays where the phone put it")),
+            Switch(key="uw_720p", default=False,
+                   text=tr("Плавный широкий угол в 60 FPS (Pixel)", "Smooth wide angle at 60 FPS (Pixel)"),
+                   subtext=tr("Кадр 1280×720 вместо 1792×1008. Это хак для Pixel 11 Pro",
+                              "1280×720 instead of 1792×1008. A workaround for the Pixel 11 Pro")),
+            Header(text=tr("Бесшовное переключение", "Seamless switching")),
+            Selector(key="dual_mode", default=DUAL_AS_APP,
+                     text=tr("Режим двух камер", "Two-camera mode"),
+                     items=[tr("Как в приложении", "As in the app"),
+                            tr("Выключено (одна камера)", "Off (single camera)"),
+                            tr("Всегда включено", "Always on")],
+                     subtext=tr("«Всегда включено» держит открытыми обе камеры: переключение без паузы, "
+                                "но если телефон этого не умеет, приложение останется на одной камере",
+                                "“Always on” keeps both cameras open: switching without a pause, "
+                                "but if the phone cannot do it the app falls back to a single camera")),
+            Header(text=tr("Запуск и запись", "Launch and recording")),
+            Switch(key="watchdog", default=True,
+                   text=tr("Перезапуск камеры", "Camera restart"),
+                   subtext=tr("Если она не открылась за 2 секунды или сломалась во время записи",
+                              "If it has not opened within 2 seconds or fails while recording")),
+            Switch(key="defer_sweep", default=True,
+                   text=tr("Без замираний раз в 10 секунд", "No freezes every 10 seconds"),
+                   subtext=tr("Пока камера открыта, уборка памяти плагинов ждёт, но не дольше 5 минут",
+                              "While the camera is open, plugin memory cleanup waits, but no longer than 5 minutes")),
+            Divider(text=tr("Работает только с Camera X: Настройки AyuGram или exteraGram → Чаты → Камера → "
+                            "Тип камеры",
+                            "Works only with Camera X: AyuGram or exteraGram Preferences → Chats → Camera → "
+                            "Camera Type")),
+            Text(text=tr("Скопировать журнал камеры", "Copy camera log"), icon="msg_copy",
+                 on_click=lambda *_: self.copy_journal()),
+        ]
+        hidden = {key for name, key in OPTIONAL.items() if key and name in self.absent}
+        return [x for x in items if getattr(x, "key", None) not in hidden]
+
+    # ---------- журнал ----------
+    def log_msg(self, msg):
+        self.journal.append(datetime.now().strftime("%H:%M:%S.%f")[:-3] + " " + msg)
+        if len(self.journal) > JOURNAL_LINES:
+            del self.journal[:len(self.journal) - JOURNAL_LINES]
+        try:
+            self.log(msg)
+        except Exception:
+            pass
+
+    def log_once(self, key, msg):
+        if key not in self.logged_once:
+            self.logged_once.add(key)
+            self.log_msg(msg)
+
+    def copy_journal(self):
+        try:
+            phone = f"{jclass('android.os.Build').MODEL}, Android {jclass('android.os.Build$VERSION').RELEASE}"
+        except Exception:
+            phone = "unknown phone"
+        copy_to_clipboard(f"{__id__} {__version__}, {phone}\n" + "\n".join(self.journal))
+        BulletinHelper.show_success(tr("Журнал скопирован", "Log copied"))
+
+    # ---------- стабилизация ----------
+    def session(self):
+        if self.ctx:
+            return self.ctx[-1]["s"]
+        return self.active
+
+    def remember_selector(self, selector):
+        self.selector = selector
+        self.selector_at = now()
+
+    def preview_camera_info(self):
+        """CameraInfo камеры, для которой прямо сейчас собирается превью, если удалось узнать."""
+        selector, session = self.selector, self.session()
+        if selector is None or session is None or now() - self.selector_at > 5.0:
+            return None
+        try:
+            infos = get_field(session, "provider").getAvailableCameraInfos()
+            matched = selector.filter(infos)
+            if matched is None or matched.isEmpty():
+                return None
+            return matched.get(0)
+        except Exception:
+            return None
+
+    def characteristics_of(self, cam_id):
+        cached = self.chars_cache.get(cam_id)
+        if cached is None:
+            cached = app_context().getSystemService("camera").getCameraCharacteristics(cam_id)
+            self.chars_cache[cam_id] = cached
+        return cached
+
+    def camera_characteristics(self):
+        """Характеристики камеры, для которой собирается превью. None — камеру не опознали."""
+        info = self.preview_camera_info()
+        if info is not None:
+            try:
+                cam_id = getattr(java_class(CAMERA2_INFO), "from")(info).getCameraId()
+                return self.characteristics_of(cam_id)
+            except Exception as e:
+                self.log_once("chars-id", f"camera id: {e}")
+        # CameraInfo не получилась: ищем камеру по линзе и берём первую, которая умеет стабилизацию.
+        session = self.session()
+        if session is None:
+            return None
+        try:
+            facing = LENS_FACING_FRONT if is_front(session) else LENS_FACING_BACK
+            first = None
+            for cam_id in java_items(app_context().getSystemService("camera").getCameraIdList()):
+                chars = self.characteristics_of(cam_id)
+                if jnum(chars.get(java_class(CAMERA_CHARS).LENS_FACING)) != facing:
+                    continue
+                if first is None:
+                    first = chars
+                if self.stab_mode(chars) is not None:
+                    return chars
+            return first
+        except Exception as e:
+            self.log_once("chars", f"camera features: {e}")
+            return None
+
+    def stab_mode(self, chars):
+        """(значение, имя) режима стабилизации для этой камеры или None, если она её не умеет."""
+        try:
+            key = java_class(CAPTURE_REQUEST).CONTROL_VIDEO_STABILIZATION_MODE
+            keys = chars.getAvailableCaptureRequestKeys()
+            if keys is None or not keys.contains(key):
+                return None
+            modes = int_list(chars.get(java_class(CAMERA_CHARS).CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES))
+            if sdk_int() >= SDK_TIRAMISU and STAB_PREVIEW in modes:
+                return STAB_PREVIEW, "PREVIEW_STABILIZATION"
+            if STAB_ON in modes:
+                return STAB_ON, "ON"
+        except Exception as e:
+            self.log_once("stab-mode", f"stabilization mode: {e}")
+        return None
+
+    def apply_optical(self, chars, extender) -> bool:
+        if not self.get_setting("ois", True):
+            return False
+        try:
+            key = java_class(CAPTURE_REQUEST).LENS_OPTICAL_STABILIZATION_MODE
+            keys = chars.getAvailableCaptureRequestKeys()
+            if keys is None or not keys.contains(key):
+                return False
+            available = int_list(chars.get(java_class(CAMERA_CHARS).LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION))
+            if OPTICAL_ON not in available:
+                return False
+            return set_request_option(extender, key, OPTICAL_ON)
+        except Exception:
+            return False
+
+    def inject_stabilization(self, builder):
+        """Стабилизация для превью, которое сейчас соберётся. Камеру не опознали — не трогаем."""
+        if not self.get_setting("force_stab", True):
+            return
+        try:
+            chars = self.camera_characteristics()
+            if chars is None:
+                self.log_once("stab-cam", "stabilization: camera is not identified, left as the app set it")
+                return
+            facing = "front" if jnum(chars.get(java_class(CAMERA_CHARS).LENS_FACING)) == LENS_FACING_FRONT else "rear"
+            if facing == "front" and self.get_setting("front_no_stab", False):
+                self.log_once("stab-front-off", "stabilization: off on the front camera (plugin setting)")
+                return
+            mode = self.stab_mode(chars)
+            if mode is None:
+                self.log_once(f"stab-none-{facing}",
+                              f"stabilization: the {facing} camera does not support it, left as is")
+                return
+            extender = camera2_extender(builder)
+            if extender is None:
+                self.log_once("stab-interop", "stabilization: Camera2Interop is not available, left as is")
+                return
+            value, name = mode
+            if not set_request_option(extender, java_class(CAPTURE_REQUEST).CONTROL_VIDEO_STABILIZATION_MODE, value):
+                self.log_once(f"stab-fail-{facing}", f"stabilization: {facing} camera, the app refused the option")
+                return
+            optical = self.apply_optical(chars, extender)
+            self.log_once(f"stab-{facing}-{value}",
+                          f"stabilization: {facing} camera, {name}" + (", optical on" if optical else ""))
+            if self.ctx:
+                self.ctx[-1]["applied"].add(f"stabilization {name}" + (" + OIS" if optical else ""))
+        except Exception as e:
+            self.log_once("stab-err", f"stabilization: {e}")
+
+    # ---------- открытие и закрытие камеры ----------
+    def bind_begin(self, session):
+        self.active = session
+        self.ctx.append({"s": session, "t0": now(), "applied": set()})
+
+    def bind_end(self, session):
+        c = self.ctx.pop() if self.ctx else None
+        try:
+            if is_closed(session):
+                return
+            who = "seamless mode, " if is_dual(session) else f"#{self.track(session)} "
+            who += "front" if is_front(session) else "rear"
+            applied = ", ".join(sorted(c["applied"])) if c else ""
+            self.log_msg(f"{who}: bound in {int((now() - c['t0']) * 1000) if c else -1} ms, "
+                         f"{get_field(session, 'recordingFrameRate')} fps"
+                         + (f", {applied}" if applied else "")
+                         + ("" if get_field(session, "camera") is not None else ", CAMERA IS NOT BOUND"))
+        except Exception as e:
+            self.log_msg(f"opening the camera: {e}")
+
+    # ---------- размер кадра, частота, кнопки зума ----------
+    def preview_sizes(self, sixty, sizes):
+        """Основная камера в 60 FPS: первым ставим 1280×720. На 1792×1008 ширик не успевает и теряет кадры."""
+        s = self.ctx[-1]["s"] if self.ctx else self.active
+        if s is None or is_dual(s) or is_front(s) or not self.get_setting("uw_720p", False):
+            return None
+        if sixty is None or sixty.isEmpty() or sizes is None:
+            return None
+        pick = None
+        for size in sizes.toArray():
+            w, h = jnum(size.getWidth()), jnum(size.getHeight())
+            if (max(w, h), min(w, h)) == UW_PREVIEW and sixty.contains(size):
+                pick = size
+                break
+        if pick is None:
+            self.log_once("sizes-none", "no 1280×720 at 60 FPS, frame size left as is")
+            return None
+        res = jclass("java.util.ArrayList")(sizes)
+        res.remove(pick)
+        res.add(jint(0), pick)
+        if self.ctx:
+            self.ctx[-1]["applied"].add("frame 1280×720")
+        return res
+
+    def encoder_fps(self, view):
+        """Частоту кружка приложение берёт с камеры в момент старта записи. Фронталка у нас в 30, и без этого
+        кружок, начатый с неё, писался бы в 30 целиком, даже куски с основной камерой в 60."""
+        if not self.get_setting("front_no_60", True) or jbool(get_field(view, "useCamera2")):
+            return None
+        s = get_field(view, "cameraXSession")
+        if s is None or is_dual(s) or not jbool(jclass(CONFIG).getExtendedFramesPerSecond()):
+            return None
+        if jnum(get_field(s, "recordingFrameRate")) >= 60:
+            return None
+        self.log_msg("recording at 60 fps: it started on the front camera (30 fps), the rear one will run at 60")
+        return 60
+
+    def lens_stops(self, ratios):
+        """Телевик Pixel 11 Pro по углу обзора 4,29×, и кнопка встаёт туда же, а включается он с 5×.
+        Кнопки дороже 1,5× переносим на ближайший целый зум вверх."""
+        if ratios is None or not self.get_setting("tele_stop", False):
+            return None
+        vals = [float(r) for r in ratios]
+        out = [float(int(v) + 1) if v > 1.5 and v - int(v) > 0.05 else v for v in vals]
+        if out == vals:
+            return None
+        self.log_once("stops", "zoom buttons: "
+                      + ", ".join(f"{a:.2f}×→{b:g}×" for a, b in zip(vals, out) if a != b))
+        return jarray(jfloat)(out)
+
+    # ---------- уборка памяти плагинов ----------
+    def defer_sweep(self) -> bool:
+        """Приложение зовёт уборку из своего фонового потока раз в 10 с. True — пропустить её."""
+        s = self.active
+        if s is not None and is_closed(s):
+            if self.active is s:
+                self.active = None
+            s = None
+        if s is None or not self.get_setting("defer_sweep", True):
+            self.sweep_since = None
+            return False
+        if self.sweep_since is None:
+            self.sweep_since = now()
+            self.log_msg("memory cleanup waits while the camera is open")
+        elif now() - self.sweep_since > SWEEP_DEFER_LIMIT:
+            self.sweep_since = None
+            return False
+        return True
+
+    # ---------- наблюдение за камерой ----------
+    def track(self, session):
+        """Следим, открылась ли камера и не сломалась ли. Возвращает её номер для журнала."""
+        key = session.hashCode()
+        t = self.tracked.get(key)
+        first = t is None
+        if first:
+            self.cam_count += 1
+            t = {"s": session, "n": self.cam_count, "created": now(), "retries": 0, "errors": 0}
+            self.tracked[key] = t
+        t.update(phase="start", t_bind=now(), err_since=None, last="", hal_wait=False)
+        if first:
+            self.reschedule(key, POLL_START_MS)
+        return t["n"]
+
+    def reschedule(self, key, delay_ms):
+        run_on_ui_thread(lambda: self.poll(key), delay_ms)
+
+    def stop_watch(self, key, why):
+        t = self.tracked.pop(key, None)
+        if t is not None:
+            self.log_msg(f"#{t['n']}: {why}")
+
+    def poll(self, key):
+        t = self.tracked.get(key)
+        if t is None:
+            return
+        try:
+            if is_closed(t["s"]):
+                self.stop_watch(key, "camera closed")
+                if self.active is not None and self.active.hashCode() == key:
+                    self.active = None  # не держим в памяти ни камеру, ни экран записи
+                return
+            if now() - t["created"] > WATCH_LIMIT or is_dual(t["s"]):
+                self.stop_watch(key, "no longer watched")
+                return
+            delay = POLL_START_MS if jbool(get_field(t["s"], "isBinding")) else self.check(t)
+            t["errors"] = 0
+        except Exception as e:
+            t["errors"] += 1
+            if t["errors"] >= POLL_ERRORS or key not in self.tracked:
+                self.stop_watch(key, f"no longer watched, error: {e}")
+                return
+            delay = POLL_WATCH_MS
+        self.reschedule(key, delay)
+
+    def check(self, t):
+        """Один шаг наблюдения. Возвращает задержку до следующего опроса, мс."""
+        s, n = t["s"], t["n"]
+        kind, err, desc = cam_state(get_field(s, "camera"))
+        elapsed_ms = int((now() - t["t_bind"]) * 1000)
+        if desc != t["last"]:
+            t["last"] = desc
+            self.log_msg(f"#{n}: {desc} (+{elapsed_ms} ms)")
+        if kind == "OPEN" and err is None:
+            t["err_since"] = None
+            t["hal_wait"] = False
+            if t["phase"] != "watch":
+                if t["phase"] == "start":
+                    self.log_msg(f"#{n}: camera opened in {elapsed_ms} ms"
+                                 + (f" (restarts: {t['retries']})" if t["retries"] else ""))
+                t["phase"] = "watch"
+                t["retries"] = 0
+            return POLL_WATCH_MS
+        if err in HOPELESS_ERRORS:
+            if t["phase"] != "gaveup":
+                self.log_msg(f"#{n}: {desc}, a restart will not help, waiting")
+                t["phase"] = "gaveup"
+            return POLL_WATCH_MS
+        # Упал системный модуль камеры: камеры на секунды пропадают из системы. Перезапуск сейчас
+        # не найдёт камеру и только потратит попытки — ждём, CameraX откроет камеру сама.
+        if not hal_ready():
+            if not t["hal_wait"]:
+                t["hal_wait"] = True
+                self.log_msg(f"#{n}: cameras are gone from the system, waiting")
+            t["t_bind"] = now()
+            t["err_since"] = None
+            return POLL_START_MS
+        if t["hal_wait"]:
+            t["hal_wait"] = False
+            t["t_bind"] = now()
+            self.log_msg(f"#{n}: cameras are back")
+            return POLL_START_MS
+        broken = is_broken(kind, err)
+        if t["phase"] == "start":
+            if broken:
+                t["err_since"] = t["err_since"] or now()
+                if now() - t["err_since"] >= ERROR_GRACE_START:
+                    self.restart(t, desc)
+                    return POLL_START_MS
+            else:
+                t["err_since"] = None
+            if now() - t["t_bind"] >= START_TIMEOUT:
+                self.restart(t, f"{desc}, not open after {elapsed_ms} ms")
+            return POLL_START_MS
+        if t["phase"] == "watch":
+            t["err_since"] = t["err_since"] or now()
+            if now() - t["err_since"] >= (ERROR_GRACE_WATCH if broken else REOPEN_GRACE_WATCH):
+                self.restart(t, f"{desc} while in use")
+            return POLL_START_MS
+        return POLL_WATCH_MS  # сдались: ждём, пока камера откроется сама
+
+    def restart(self, t, why):
+        n = t["n"]
+        if not self.get_setting("watchdog", True):
+            self.log_msg(f"#{n}: camera is not working ({why}), restart is off in the settings")
+            t["phase"] = "gaveup"
+            return
+        if t["retries"] >= MAX_RETRIES:
+            self.log_msg(f"#{n}: {MAX_RETRIES} restarts did not help, waiting ({why})")
+            t["phase"] = "gaveup"
+            return
+        t["retries"] += 1
+        self.log_msg(f"#{n}: restart {t['retries']}/{MAX_RETRIES}: {why}")
+        rebind = find_method(SESSION, "rebindCamera")
+        if rebind is not None:
+            invoke_no_args(rebind, t["s"])

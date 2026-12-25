@@ -1,0 +1,216 @@
+"""Smoke test for round_cam_vivo.plugin without an Android device.
+
+Stubs the Chaquopy / exteraGram SDK modules, loads the plugin as a Python module
+and exercises the pure-Python paths (settings, defaults, journal, watchdog state).
+Run: python3 tests/smoke_test.py
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import types
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PLUGIN = os.path.join(ROOT, "round_cam_vivo.plugin")
+
+
+# ---------- stubs ----------
+class _Any:
+    def __init__(self, *a, **kw):
+        self.args = a
+        self.kw = kw
+
+    def __getattr__(self, name):
+        return _Any()
+
+    def __call__(self, *a, **kw):
+        return _Any()
+
+    def __eq__(self, other):
+        return isinstance(other, _Any)
+
+    def __hash__(self):
+        return 0
+
+    def __bool__(self):
+        return False
+
+    def __iter__(self):
+        return iter(())
+
+    def __str__(self):
+        return ""
+
+
+def _module(name, **attrs):
+    mod = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(mod, key, value)
+    sys.modules[name] = mod
+    return mod
+
+
+class Setting:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class BasePlugin:
+    def __init__(self):
+        self.settings = {}
+        self.logs = []
+
+    def get_setting(self, key, default=None):
+        return self.settings.get(key, default)
+
+    def set_setting(self, key, value, reload_settings=False):
+        self.settings[key] = value
+
+    def hook_method(self, method, hook, priority=0):
+        return ("hook", hook, method)
+
+    def unhook_method(self, ref):
+        pass
+
+    def log(self, msg):
+        self.logs.append(msg)
+
+
+class MethodHook:
+    def before_hooked_method(self, param):
+        pass
+
+    def after_hooked_method(self, param):
+        pass
+
+
+def jclass(name):
+    raise RuntimeError("no Java in this test")
+
+
+def jarray(_type):
+    def make(values):
+        return list(values)
+    return make
+
+
+def jfloat(v):
+    return float(v)
+
+
+def jint(v):
+    return int(v)
+
+
+_module("android_utils", copy_to_clipboard=lambda *_: None,
+        run_on_ui_thread=lambda *_: None)
+_module("base_plugin", BasePlugin=BasePlugin, MethodHook=MethodHook)
+_module("java", jarray=jarray, jclass=jclass, jfloat=jfloat, jint=jint)
+_module("ui")
+_module("ui.bulletin", BulletinHelper=_Any())
+_module("ui.settings", Divider=Setting, Header=Setting, Selector=Setting,
+        Switch=Setting, Text=Setting)
+_module("org")
+
+
+def load_plugin():
+    spec = importlib.util.spec_from_loader(
+        "round_cam_vivo", importlib.machinery.SourceFileLoader("round_cam_vivo", PLUGIN))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["round_cam_vivo"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def main():
+    mod = load_plugin()
+
+    # metadata
+    assert mod.__id__ == "round_cam_vivo"
+    assert mod.__version__ == "1.3"
+    assert mod.__category__ == ["media"]
+    assert "Vivo" in mod.__name__
+
+    plugin = mod.RoundCamVivoPlugin()
+    plugin.clear_state()
+
+    # settings: every switch/selector must have a key, and the Vivo defaults must hold
+    items = plugin.create_settings()
+    keys = {getattr(i, "key", None): i for i in items if getattr(i, "key", None)}
+    expected = {
+        "front_no_60": True,
+        "front_no_stab": False,
+        "force_stab": True,
+        "ois": True,
+        "tele_stop": False,
+        "uw_720p": False,
+        "dual_mode": mod.DUAL_AS_APP,
+        "watchdog": True,
+        "defer_sweep": True,
+    }
+    assert set(expected) == set(keys), (sorted(expected), sorted(keys))
+    for key, default in expected.items():
+        assert keys[key].default == default, (key, keys[key].default, default)
+
+    # settings screen can be translated and hidden switches are dropped
+    plugin.absent = ("opticalZoomRatios", "buildPreview")
+    hidden_keys = {getattr(i, "key", None) for i in plugin.create_settings()}
+    assert "tele_stop" not in hidden_keys
+    assert "force_stab" in hidden_keys  # missing buildPreview must not hide the main fix
+
+    # dual mode: as in the app by default, not "always off"
+    assert plugin.dual_mode() == mod.DUAL_AS_APP
+
+    # watchdog / sweep paths with no camera open
+    assert plugin.defer_sweep() is False
+    assert plugin.get_setting("uw_720p", False) is False
+    plugin.preview_sizes(None, None)
+    assert plugin.lens_stops(None) is None
+    assert plugin.lens_stops([1.0, 4.29]) is None  # tele_stop off -> native stops
+
+    # journal keeps its shape and is capped
+    plugin.clear_state()
+    for i in range(mod.JOURNAL_LINES + 20):
+        plugin.log_msg(f"line {i}")
+    assert len(plugin.journal) == mod.JOURNAL_LINES
+    assert plugin.journal[-1].endswith(f"line {mod.JOURNAL_LINES + 19}")
+    assert len(plugin.journal[0].split(" ")[0].split(":")) == 3  # HH:MM:SS
+
+    # hooks: the stabilization hook must be registered and Vivo-relevant hooks present
+    registered = []
+
+    def fake_find_method(cls_name, method_name, nparams=0):
+        registered.append((cls_name, method_name, nparams))
+        return _Any()
+
+    mod.find_method = fake_find_method
+    plugin.clear_state()
+    plugin.on_plugin_load()
+    names = {name for _cls, name, _n in registered}
+    assert "buildPreview" in names
+    assert "build" in names
+    assert "isRoundDualAvailable" in names
+    assert plugin.absent == ()
+    assert any("version 1.3" in line for line in plugin.journal)
+    assert any("stabilization forced via Camera2Interop" in line for line in plugin.journal)
+    assert any("seamless switching as in the app" in line for line in plugin.journal)
+    assert any("zoom buttons native" in line for line in plugin.journal)
+
+    # the stabilization hook is a no-op when switched off
+    plugin.settings = {"force_stab": False}
+    plugin.clear_state()
+    plugin.inject_stabilization(_Any())
+    assert plugin.journal == []
+
+    # with no camera identified nothing is written to the frame config
+    plugin.settings = {}
+    plugin.clear_state()
+    plugin.inject_stabilization(_Any())
+    assert any("camera is not identified" in line for line in plugin.journal)
+
+    print("smoke test: OK")
+    print("\n".join(plugin.journal[:4]))
+
+
+if __name__ == "__main__":
+    main()
