@@ -91,7 +91,7 @@ __description__ = (
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.14"
+__version__ = "3.15"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -173,6 +173,11 @@ META_CROP = "android.scaler.cropRegion"
 # промежуточные значения жеста — нет.
 TELE_BAND = 0.92
 TELE_STREAM_TRIES = 3     # сколько сессий с перископным размером превью пробуем, дальше рычаг закрываем
+# 3.15: итог по кружку на 3×. Меньше такого числа кадров на телевике — это не запись на 3×, а
+# случайный проход зума, и вердикт по нему был бы выдумкой.
+TELE_VERDICT_FRAMES = 15
+# Доля кадров на телевике, которые обязаны прийти с cam 3, чтобы итог назвать «перископом».
+TELE_VERDICT_SHARE = 0.9
 NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
 SDK_TIRAMISU = 33
 
@@ -1064,6 +1069,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.lift_sent_min = None        # границы тех же значений за открытие камеры
         self.lift_sent_max = None
         self.lens_range = {}        # id модуля -> (мин, макс) крата, на котором он стримил
+        self.tele_frames = {}       # id модуля -> кадры записи на крате телевика; сбрасывает round_verdict при закрытии
         self.phys_keys = None     # ключи запроса, доступные для физических камер
         self.reach_on = None      # тумблер tele_lift, перечитывается раз в STAB_RECHECK
         self.reach_front = True   # открыта ли фронталка: по умолчанию «да», то есть не поднимаем
@@ -1422,6 +1428,19 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "already in the telephoto corridor. At 1x and on the front "
                                           "camera the list is left alone. After three sessions that "
                                           "still answer with module 2 the lever closes itself")),
+                lambda: Switch(key="round_verdict", default=True,
+                               text=tr("Итог по кружку на 3× плашкой", "Verdict for the 3x round video"),
+                               subtext=tr("С 3.15. Нужно включённое чтение модулей. В конце записи на 3× "
+                                          "всплывает плашка: снят ли кружок перископом (модуль 3) или это "
+                                          "цифровой кроп основного модуля. Решается по кадрам, которые "
+                                          "ушли в запись на телевике, а не по карте за всё открытие. "
+                                          "Журнал пишет то же самое строкой round video: telephoto 3x = ...",
+                                          "Since 3.15. Needs the lens readout on. When a 3x round video "
+                                          "ends, a banner says whether it came from the periscope (module 3) "
+                                          "or is a digital crop of the main module. It is decided by the "
+                                          "frames that went into the recording at telephoto, not by the map "
+                                          "for the whole camera session. The journal logs the same as "
+                                          "round video: telephoto 3x = ...")),
                 lambda: Switch(key="result_probe", default=True,
                                text=tr("Смотреть, каким модулем отвечает камера",
                                        "Watch which sub-camera streams"),
@@ -2648,6 +2667,10 @@ class RoundCamVivoPlugin(BasePlugin):
         if value is not None:
             lo, hi = self.lens_range.get(name, (value, value))
             self.lens_range[name] = (min(lo, value), max(hi, value))
+            # 3.15: кадр на телевике — тот, что ушёл в кружок при кнопке 3× (запрос, а не промежуточный
+            # жест); по этим кадрам в конце записи решаем, перископ это был или кроп основного
+            if name != "none" and self.tele_ratio and value >= self.tele_ratio * TELE_BAND:
+                self.tele_frames[name] = self.tele_frames.get(name, 0) + 1
         if name == self.lens_last:
             return
         self.lens_last = name
@@ -2729,6 +2752,59 @@ class RoundCamVivoPlugin(BasePlugin):
                 self.log_msg(f"lens map: {parts} - one module served the whole zoom range, so the "
                              "requested ratio is not what picks the lens here")
         self.lens_range = {}
+
+    def round_verdict(self):
+        """3.15: итог по кружку — перископ ли снял 3×, или цифровой кроп основного модуля.
+
+        Решаем по кадрам, которые ушли в запись на крате телевика (tele_frames), а не по карте
+        модулей за всё открытие камеры: карта 3.14 говорила «модуль 3 не появился», но не говорила,
+        на какие кадры 3× пришёлся. Итог печатается в журнал и всплывает плашкой в конце записи,
+        чтобы не открывать журнал после каждого кружка. Без чтения модулей вердикт не выносим."""
+        frames = self.tele_frames
+        self.tele_frames = {}
+        if self.probe_ref in (None, False):
+            return
+        total = sum(frames.values())
+        if not total:
+            return
+        pid = str(self.tele_pid) if self.tele_pid else None
+        if pid is None or total < TELE_VERDICT_FRAMES:
+            if pid is None:
+                self.log_msg(f"round video: {total} frames on the telephoto stretch, but the periscope "
+                             "candidate is unknown - no verdict")
+            else:
+                self.log_msg(f"round video: only {total} frames on the telephoto stretch - too few "
+                             "for a verdict")
+            return
+        tele = frames.get(pid, 0)
+        others = {m: c for m, c in frames.items() if m != pid}
+        main = max(others, key=others.get) if others else "none"
+        if tele / total >= TELE_VERDICT_SHARE:
+            kind = "periscope"
+            self.log_msg(f"round video: telephoto 3x = periscope (module {pid}) on {tele} of {total} frames")
+            ok_text = tr("Кружок на 3× снят перископом (модуль " + pid + ")",
+                         "This 3x round video is from the periscope (module " + pid + ")")
+        elif tele == 0:
+            kind = "crop"
+            self.log_msg(f"round video: telephoto 3x = digital crop of module {main}, the periscope "
+                         f"(module {pid}) never streamed in {total} frames")
+            bad_text = tr("Кружок на 3× — кроп модуля " + main + ", перископ не включился",
+                          "This 3x round video is a crop of module " + main + ", the periscope did not stream")
+        else:
+            kind = "mixed"
+            self.log_msg(f"round video: telephoto 3x = mixed, module {pid} on {tele} of {total} frames, "
+                         f"the rest on module {main}")
+            bad_text = tr(f"Кружок на 3× — перископ лишь в {tele} из {total} кадров",
+                          f"This 3x round video is the periscope in only {tele} of {total} frames")
+        if not self.get_setting("round_verdict", True):
+            return
+        try:
+            if kind == "periscope":
+                BulletinHelper.show_success(ok_text)
+            else:
+                BulletinHelper.show_error(bad_text)
+        except Exception as e:
+            self.log_once("verdict-toast", f"round video: the verdict could not be shown ({one_line(e, 80)})")
 
     def zoom_summary(self):
         """Итог по зуму за открытие камеры: лимит строк мог съесть плато, а нужен именно верх.
@@ -3152,6 +3228,7 @@ class RoundCamVivoPlugin(BasePlugin):
                 self.zoom_summary()
                 self.lens_map_summary()
                 self.lens_blind_note()
+                self.round_verdict()
                 try:
                     self.set_setting("probe_live", 0)   # закрылось само: прошлый запуск чист
                 except Exception:

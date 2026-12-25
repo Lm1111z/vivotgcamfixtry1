@@ -171,7 +171,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "3.14"
+    assert mod.__version__ == "3.15"
 
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
@@ -202,6 +202,8 @@ def main():
         # размер потока, который умеет только перископ. После TELE_STREAM_TRIES отказов выключается
         # сам — тумблер с телефона никто не просит искать.
         "tele_stream": True,
+        # 3.15: плашка с итогом по кружку на 3×. Только показ: журнал пишется всегда.
+        "round_verdict": True,
         "uw_720p": False,
         "dual_force": False,
         "stab_over_dual": True,
@@ -1298,7 +1300,7 @@ def main():
     mod.static_field = saved_field
     plugin.journal = journal_before + plugin.journal
     assert plugin.absent == ()
-    assert any("version 3.14" in line for line in plugin.journal)
+    assert any("version 3.15" in line for line in plugin.journal)
     # 3.14: состояние рычага размера обязано быть видно в журнале — иначе «не сработало» и
     # «не включено» неотличимы
     assert any("periscope size lever on" in line for line in plugin.journal), plugin.journal
@@ -1378,6 +1380,109 @@ def main():
     plugin.lens_range = {"2": (0.76, 10.0), "4": (0.67, 1.68)}
     plugin.lens_map_summary()
     assert any("switches modules by itself" in line for line in plugin.journal), plugin.journal
+    plugin.clear_state()
+
+    # 3.15: итог по кружку на 3× решается по кадрам на телевике, а не по карте всей сессии
+    plugin.clear_state()
+    plugin.ctx = [{"s": _Any(), "t0": 0.0, "applied": set()}]
+    plugin.probe_ref, plugin.key_names_done, plugin.key_names_named = "ref", True, True
+    plugin.key_lens = "zoom-id"
+    plugin.key_ratio = "zoom-ratio"
+    plugin.key_ask = None
+    plugin.tele_pid, plugin.tele_ratio = "3", 2.97
+    plugin.lift_step, plugin.lift_locked, plugin.lift_maxed = 0, False, False
+    plugin.settings["round_verdict"] = True
+
+    class _Shown:
+        def __init__(self):
+            self.items = []
+
+        def show_success(self, text):
+            self.items.append(("ok", str(text)))
+
+        def show_error(self, text):
+            self.items.append(("bad", str(text)))
+
+    class _Frame:
+        def __init__(self, module, ratio):
+            self.module, self.ratio = module, ratio
+
+        def get(self, key):
+            if key == "zoom-id":
+                return self.module
+            if key == "zoom-ratio":
+                return self.ratio
+            return None
+
+    def run_recording(frames):
+        plugin.journal, plugin.tele_frames, plugin.lens_range = [], {}, {}
+        for module, ratio in frames:
+            plugin.observe_capture_result(_Frame(module, ratio))
+        plugin.round_verdict()                  # то же, что делает poll() при закрытии камеры
+        return [line for line in plugin.journal if "round video" in line]
+
+    shown = _Shown()
+    saved_toast = mod.BulletinHelper
+    mod.BulletinHelper = shown
+    try:
+        # периск на 3x: все кадры на телевике пришли с cam 3
+        lines = run_recording([("2", 1.0)] * 3 + [("3", 2.96)] * 20)
+        assert lines == ["round video: telephoto 3x = periscope (module 3) on 20 of 20 frames"] or \
+            any("telephoto 3x = periscope (module 3) on 20 of 20 frames" in l for l in lines), lines
+        assert shown.items == [("ok", "Кружок на 3× снят перископом (модуль 3)")] or \
+            shown.items[-1][0] == "ok", shown.items
+        assert plugin.tele_frames == {}          # verdict consumes the counters
+
+        # кроп основного модуля: 3x пришёл с модуля 2, перископ не включился
+        shown.items = []
+        lines = run_recording([("2", 2.96)] * 30 + [("2", 1.0)] * 10)
+        assert any("digital crop of module 2" in l and "never streamed in 30 frames" in l
+                   for l in lines), lines
+        assert shown.items and shown.items[-1][0] == "bad", shown.items
+
+        # смешанный: половина кадров на перископе — не говорим «перископ» и не говорим «кроп»
+        shown.items = []
+        lines = run_recording([("2", 2.96)] * 20 + [("3", 2.96)] * 20)
+        assert any("telephoto 3x = mixed, module 3 on 20 of 40 frames" in l for l in lines), lines
+        assert shown.items[-1][0] == "bad", shown.items
+
+        # мало кадров на телевике — это проход зума, вердикта нет
+        shown.items = []
+        lines = run_recording([("2", 2.96)] * 5 + [("2", 1.0)] * 50)
+        assert any("too few for a verdict" in l for l in lines), lines
+        assert shown.items == [], shown.items
+
+        # только 1x — на телевике кадров не было, и строки нет вовсе
+        shown.items = []
+        lines = run_recording([("2", 1.0)] * 40)
+        assert lines == [] and shown.items == [], (lines, shown.items)
+
+        # плашка выключена тумблером: журнал пишется, всплывашки нет
+        shown.items = []
+        plugin.settings["round_verdict"] = False
+        lines = run_recording([("3", 2.96)] * 20)
+        assert any("periscope (module 3)" in l for l in lines), lines
+        assert shown.items == [], shown.items
+        plugin.settings["round_verdict"] = True
+
+        # чтение модулей выключено: вердикт не выносим, даже если кадры как-то накопились
+        shown.items = []
+        plugin.tele_frames = {"2": 40}
+        plugin.probe_ref = False
+        plugin.round_verdict()
+        assert shown.items == [] and plugin.tele_frames == {}, shown.items
+        plugin.probe_ref = "ref"
+
+        # перископ не опознан вообще: честно говорим, что вердикта нет
+        shown.items = []
+        plugin.tele_pid = None
+        lines = run_recording([("2", 2.96)] * 40)
+        assert any("the periscope candidate is unknown - no verdict" in l for l in lines), lines
+        assert shown.items == [], shown.items
+        plugin.tele_pid = "3"
+    finally:
+        mod.BulletinHelper = saved_toast
+    plugin.ctx = []
     plugin.clear_state()
 
     # 3.13: последний рычаг после провала крата — размер потока. Плагин обязан честно сказать,
