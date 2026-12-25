@@ -11,12 +11,16 @@ __description__ = (
     "на X300 нет. Перископ 3× (70 мм) приложению виден — журналы 3.4–3.6 показали его как модуль "
     "cam 3 с оптическим отношением 2,97×, а по кнопке 3× приложение просит у камеры только 2,96×: "
     "чуть меньше порога, поэтому телефон остаётся на основном сенсоре и кропает его — отсюда мыло. "
-    "Тумблер «Телевик в упор» (выключен по умолчанию) поднимает запрос до 3,33×, чтобы HAL перешёл "
-    "на модуль 3; кнопки и фронталку он не трогает. В 3.8 этот подъём перенесён на методы самого "
-    "приложения (CameraLensSwitcher.setZoom и CameraXSession.setZoomRatio): хук на framework-класс "
-    "CaptureRequest$Builder в 3.7 ронял exteraGram в безопасный режим. Кроме того, плагин теперь "
-    "читает, каким модулем телефон реально стримит, из собственного кэша приложения "
-    "(CameraActiveLens) — строка «the HAL streams module …». Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
+    "Тумблер «Телевик в упор» поднимает запрос до 3,33×, чтобы HAL перешёл на модуль 3; кнопки "
+    "0,7 / 1 / 3 и фронталку он не трогает. С 3.9 он включён по умолчанию, потому что два журнала "
+    "подряд показывали выключенный подъём и проверить 4.0 не удавалось. Подъём живёт на методе "
+    "самого приложения (CameraXSession.setZoomRatio): хук на framework-класс CaptureRequest$Builder "
+    "в 3.7 ронял exteraGram в безопасный режим. Вывод из журнала 3.8: в стоящей на телефоне сборке нет "
+    "ни CameraActiveLens, ни CameraLensSwitcher (исходники 13.1.1 не выкладывались, а в 13.2.2 эти "
+    "классы есть), поэтому спросить у приложения, каким модулем оно стримит, негде. За этим id плагин теперь "
+    "следит сам, в результатах съёмки (тумблер «Смотреть, каким модулем отвечает камера», по "
+    "умолчанию выключен). Если обновить exteraGram до 13.2.2, там своя защита линз сама подталкивает "
+    "зум, и это стоит проверить отдельно. Как включить: Настройки exteraGram или AyuGram → Чаты → Камера → "
     "Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и "
     "сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и "
     "камеры».\n\n"
@@ -30,20 +34,24 @@ __description__ = (
     "periscope (70 mm) is visible to apps: the 3.4-3.6 journals found it as module cam 3 with an "
     "optical ratio of 2.97x, while the 3x button only asks the camera for 2.96x - a hundredth below "
     "the switch point, so the phone stays on the main sensor and crops it, which is the softness. "
-    "The Telephoto at full reach switch (off by default) lifts the request to 3.33x so the HAL "
-    "moves to module 3; it does not add zoom buttons and never touches the front camera. In 3.8 "
-    "this lift was moved onto the app's own methods (CameraLensSwitcher.setZoom and "
-    "CameraXSession.setZoomRatio): the 3.7 hook on the framework class CaptureRequest$Builder "
-    "crashed exteraGram into safe mode. The plugin now also reports which sub-camera is actually "
-    "streaming, read from the app's own cache (CameraActiveLens) — the “the HAL streams "
-    "module …” line. "
+    "The Telephoto at full reach switch lifts the request to 3.33x so the HAL moves to module 3; "
+    "it does not add zoom buttons and never touches the front camera. It is on by default since 3.9, "
+    "because two journals in a row showed the lift off and 4.0 could not be tested. The lift lives "
+    "on an app method (CameraXSession.setZoomRatio): the 3.7 hook on the framework class "
+    "CaptureRequest$Builder crashed exteraGram into safe mode. The decisive 3.8 finding: the installed "
+    "build contains neither CameraActiveLens nor CameraLensSwitcher (13.1.1 sources were never "
+    "published, while 13.2.2 has both classes), so the app cannot be asked which module it streams "
+    "with. The plugin now reads that "
+    "id from the capture results instead (the switch “Watch which sub-camera streams”, off by "
+    "default). Updating exteraGram to 13.2.2 is worth testing on its own: that version has its own "
+    "lens guard that nudges the zoom the same way. "
     "A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300. How to enable: exteraGram "
     "or AyuGram Preferences → Chats → Camera → Camera Type: Camera X; everything in the plugin is "
     "already on. If the settings screen does not open, the log and the camera report can be copied "
     "from the app menu: “Round Cam Fix: log and cameras”."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.8"
+__version__ = "3.9"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -89,8 +97,11 @@ CAPTURE_SESSION = "android.hardware.camera2.CameraCaptureSession"
 # 2.x: хук на set() дал нативный краш. 3.7: хук на build() — приложение вылетело в безопасный
 # режим, причём при выключенном тумблере подъёма зума, то есть умер сам перехват метода.
 # Зум правится в классах приложения: CameraLensSwitcher.setZoom и CameraXSession.setZoomRatio.
+# мишень проверена и снята: в стоящей на телефоне сборке setZoom не найден, а CameraActiveLens не
+# загружается (журнал 3.8). Исходники 13.1.1 не выкладывались, а в 13.2.2 оба класса есть —
+# значит, читающий модуль код приложения появился позже и рассчитывать на него нельзя
 LENS_SWITCHER = "com.exteragram.messenger.camera.CameraLensSwitcher"
-ACTIVE_LENS = "com.exteragram.messenger.camera.CameraActiveLens"
+CAPTURE_RESULT = "android.hardware.camera2.CaptureResult"
 
 # CameraMetadata: LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1 (в 1.5 было наоборот)
 LENS_FACING_FRONT = 0
@@ -511,6 +522,20 @@ def camera2_extender(builder):
         return None, f"{type(e).__name__}: {e}"
 
 
+def app_version() -> str:
+    """Версия самого приложения, а не плагина.
+
+    Журнал 3.8 построился ровно на этом промахе: CameraLensSwitcher и CameraActiveLens есть в
+    выложенных исходниках 13.2.2, а на телефоне стоит сборка, где их нет, — отсюда «missing: setZoom»
+    и негрузящийся класс. Без строки про версию приложения такие выводы снова будут гаданием."""
+    try:
+        ctx = app_context()
+        info = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0)
+        return f"app {info.versionName} ({info.versionCode})"
+    except Exception as e:
+        return f"app version unknown ({one_line(e, 40)})"
+
+
 def one_line(text, limit=280) -> str:
     """Одна строка без переводов и длинных стектрейсов: журнал должен читаться глазами."""
     out = " | ".join(str(text).replace("\r", " ").replace("\t", " ").strip().splitlines()[:3]) \
@@ -785,26 +810,29 @@ class RepeatingRequestHook(MethodHook):
     def before_hooked_method(self, param):
         try:
             self.plugin.observe_repeating(param.args[0])
+            self.plugin.arm_lens_probe(param.args[1])
         except Exception as e:
             self.plugin.log_once("repeat-hook", f"repeating request: {e}")
 
 
-class SliderZoomHook(MethodHook):
-    """CameraLensSwitcher.setZoom(float): зум, который слайдер передал переключателю линз.
+class LensResultHook(MethodHook):
+    """onCaptureCompleted(session, request, result) у колбэка CameraX — здесь лежит ответ HAL.
 
-    Через этот метод проходят и кнопки 0,7 / 1 / 3, и щипок пальцами, и для любого бэкенда камеры
-    (InstantCameraZoomSlider.lensSwitcher → sendRatioZoom → сессия). Класс принадлежит приложению,
-    вызывается редко — на изменение зума и на рампу, — поэтому читать и поднимать значение здесь
-    безопасно, в отличие от CaptureRequest$Builder (см. комментарий к константам)."""
+    Класс берётся не по имени, а у самого объекта колбэка: CameraX в этой сборке вполне может быть
+    переименован R8. Спросить приложение, каким суб-модулем оно стримит, негде — getActivePhysicalId
+    не публичный, а CameraActiveLens в стоящей на телефоне сборке отсутствует — журнал 3.8 показал
+    это на живом устройстве.
+    Но CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID (API 21) приходит в каждом результате
+    съёмки, так что модуль можно подсмотреть с другой стороны."""
 
     def __init__(self, plugin):
         self.plugin = plugin
 
-    def before_hooked_method(self, param):
+    def after_hooked_method(self, param):
         try:
-            self.plugin.zoom_gate(param, "slider")
+            self.plugin.observe_capture_result(param.args[2])
         except Exception as e:
-            self.plugin.log_once("slider-hook", f"zoom: {e}")
+            self.plugin.log_once("lens-hook", f"lens: {e}")
 
 
 class SessionZoomHook(MethodHook):
@@ -900,9 +928,18 @@ class RoundCamVivoPlugin(BasePlugin):
         self.tele_cam = None      # логическая камера, под которой этот модуль нашёлся
         self.tele_owner = {}      # id суб-модуля → id логической камеры
         self.tele_ratio = 0.0
-        self.active_lens_err = None
+        self.zoom_last_ask = None   # последняя просьба приложения: по ней видно, подняли ли зум
+        self.zoom_printed = 0       # сколько строк про зум действительно показали
+        self.zoom_session_min = None
+        self.zoom_session_max = None
+        self.probe_ref = None       # None — не пытались, False — нельзя, объект — подписка стоит
+        self.key_lens = None
+        self.key_ratio = None
+        self.probe_logged = 0
+        self.lens_last = None
+        self.lens_range = {}        # id модуля -> (мин, макс) крата, на котором он стримил
         self.phys_keys = None     # ключи запроса, доступные для физических камер
-        self.reach_on = None      # тумблер tele_reach, перечитывается раз в STAB_RECHECK
+        self.reach_on = None      # тумблер tele_lift, перечитывается раз в STAB_RECHECK
         self.reach_front = True   # открыта ли фронталка: по умолчанию «да», то есть не поднимаем
         self.reach_check_at = 0.0
         self.reach_off = False    # камера отказала поднимать зум — больше не пробуем
@@ -927,7 +964,6 @@ class RoundCamVivoPlugin(BasePlugin):
             (LENS_STOPS, "opticalZoomRatios", 3, LensStopsHook(self)),
             (CAMERA_DEVICE, "createCaptureRequest", 1, CameraDeviceHook(self)),
             (CAPTURE_SESSION, "setRepeatingRequest", 3, RepeatingRequestHook(self)),
-            (LENS_SWITCHER, "setZoom", 1, SliderZoomHook(self)),
             (SESSION, "setZoomRatio", 1, SessionZoomHook(self)),
             (PYOBJECT, "sweepNative", 0, SweepHook(self)),
         )
@@ -949,7 +985,7 @@ class RoundCamVivoPlugin(BasePlugin):
             else:
                 refs.append(ref)
         self.hook_refs, self.absent = tuple(refs), tuple(absent)
-        self.log_msg(f"=== {datetime.now():%d.%m.%Y} version {__version__}, hooks "
+        self.log_msg(f"=== {datetime.now():%d.%m.%Y} version {__version__}, {app_version()}, hooks "
                      f"{len(targets) - len(absent)} of {len(targets)}"
                      + (f", missing: {', '.join(absent)}" if absent else ""))
         self.log_msg("settings: stabilization "
@@ -964,7 +1000,7 @@ class RoundCamVivoPlugin(BasePlugin):
                      + (", rear 30 fps" if self.get_setting("rear_no_60", False) else "")
                      # по этой строке видно, был ли тумблер включён во время съёмки
                      + ", telephoto lift "
-                     + ("on" if self.get_setting("tele_reach", False) else "off"))
+                     + ("on" if self.get_setting("tele_lift", True) else "off"))
         self.log_msg("camera type: " + self.camera_type_name()
                      + " (the plugin works with Camera X only)")
         self.log_msg("app stabilization setting: " + self.app_stabilization())
@@ -1015,6 +1051,12 @@ class RoundCamVivoPlugin(BasePlugin):
             pass
 
     def on_plugin_unload(self):
+        if self.probe_ref not in (None, False):
+            try:
+                self.unhook_method(self.probe_ref)
+            except Exception:
+                pass
+        self.probe_ref = False
         for ref in self.hook_refs:
             try:
                 self.unhook_method(ref)
@@ -1121,17 +1163,19 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "Rewrites the native zoom stops for a Pixel 11 Pro. On the Vivo X300 "
                                           "there is nothing to rewrite yet: the 3.4 journal says whether the "
                                           "app can reach the periscope (physical=… and zoom verdict:)")),
-                lambda: Switch(key="tele_reach", default=False,
+                lambda: Switch(key="tele_lift", default=True,
                                text=tr("Телевик в упор", "Telephoto at full reach"),
-                               subtext=tr("Журнал 3.6: по кнопке 3× приложение просит у камеры 2,96×, "
+                               subtext=tr("С 3.9 включено по умолчанию. Журнал 3.6: по кнопке 3× "
+                                          "приложение просит у камеры 2,96×, "
                                           "а перископ совпадает с основным модулем по углу обзора на "
                                           "2,97×. Запрос на сотые доли не дотягивает до точки "
                                           "переключения, поэтому телефон остаётся на основном "
                                           "сенсоре и просто кропает его — отсюда мыло. "
                                           "Тумблер поднимает запрос до 3,33×, чтобы HAL перешёл "
                                           "на модуль 3. Кнопки 0,7 / 1 / 3 он не меняет и фронталку "
-                                          "не трогает. Включите, снимите кружок на 3× и "
-                                          "сравните: стало резче — телевик подключился",
+                                          "не трогает. Снимите кружок на 3× и сравните с прошлой "
+                                          "записью: стало резче — телевик подключился. Выключите, "
+                                          "если кадр станет хуже прошлой записи",
                                           "The 3.6 journal: at the 3x button the app asks the camera "
                                           "for 2.96x, while the periscope matches the main module at "
                                           "2.97x. The request falls a hundredth short of the switch "
@@ -1139,8 +1183,33 @@ class RoundCamVivoPlugin(BasePlugin):
                                           "- that is the softness. This switch lifts the request to "
                                           "3.33x so the HAL moves to module 3. It does not change the "
                                           "0.7 / 1 / 3 buttons and never touches the front camera. "
-                                          "Turn it on, record at 3x and compare: a sharper frame "
-                                          "means the telephoto is live")),
+                                          "On since 3.9: record at 3x and compare with the older "
+                                          "clip - a sharper frame means the telephoto is live. Turn "
+                                          "it off if the new frame looks worse")),
+                lambda: Switch(key="result_probe", default=False,
+                               text=tr("Смотреть, каким модулем отвечает камера",
+                                       "Watch which sub-camera streams"),
+                               subtext=tr("По умолчанию выключено. Спросить приложение, какой модуль "
+                                          "сейчас стримит (2 - основной, 3 - перископ, 4 - ширик), "
+                                          "нельзя: журнал 3.8 показал, что CameraActiveLens в этой "
+                                          "сборке отсутствует, а getActivePhysicalId не публичный. "
+                                          "Но id модуля приходит в результатах съёмки, и за ними можно "
+                                          "последить. В журнале появится карта вида «lens map: "
+                                          "module 2: 0,88-3,02x, module 3: 3,04-10,00x» - по ней видно, "
+                                          "переключается ли телефон сам и на каком крате. Нужна для "
+                                          "одного диагностического ролика: лишние подписки на чужие "
+                                          "классы - та причина, по которой 3.7 уехала в безопасный "
+                                          "режим, поэтому тумблер выключен",
+                                          "Off by default. An app cannot be asked which module is "
+                                          "streaming (2 - main, 3 - periscope, 4 - ultrawide): the 3.8 "
+                                          "journal showed that CameraActiveLens is missing from this "
+                                          "build and getActivePhysicalId is not public. The id does "
+                                          "arrive in the capture results, and those can be watched. "
+                                          "The journal then carries a map like lens map: "
+                                          "module 2: 0.88-3,02x, module 3: 3.04-10.00x, which shows "
+                                          "whether the phone switches by itself and at which ratio. "
+                                          "Meant for one diagnostic clip: extra hooks on foreign "
+                                          "classes are what crashed 3.7, so this stays off")),
                 lambda: Switch(key="rear_no_60", default=False,
                                text=tr("30 FPS на тылу ради стабилизации", "30 fps on the rear for stabilization"),
                                subtext=tr("Электронная стабилизация на многих телефонах работает только до 30 кадров. "
@@ -1252,9 +1321,10 @@ class RoundCamVivoPlugin(BasePlugin):
                                 if best else "; no module with a narrower field of view was found — "
                                              "the telephoto is either absent or hidden"))
                 if best is not None:
-                    lines.append("module readout: an app cannot ask the HAL which sub-camera is "
-                                 "streaming (the public CameraCharacteristics has no "
-                                 "getActivePhysicalId)"
+                    lines.append("module readout: this app build exposes no lens cache to ask "
+                                 "(the public CameraCharacteristics has no getActivePhysicalId, and "
+                                 "CameraActiveLens is not loadable here); the id does come through in "
+                                 "the capture results — the switch result_probe reads it there"
                                  + (f"; phys_keys={self.phys_keys} means a stream cannot be pinned to "
                                     "a module either — the zoom ratio is the only lever" if
                                     self.phys_keys == 0 else ""))
@@ -1475,7 +1545,7 @@ class RoundCamVivoPlugin(BasePlugin):
                      f"Android {static_field('android.os.Build$VERSION', 'RELEASE')}")
         except Exception:
             phone = "unknown phone"
-        report = (f"{__id__} {__version__}, {phone}\n"
+        report = (f"{__id__} {__version__}, {phone}, {app_version()}\n"
                   + f"camera type: {self.camera_type_name()}\n"
                   + self.camera_report() + "\n\n"
                   + "\n".join(self.journal))
@@ -1504,7 +1574,8 @@ class RoundCamVivoPlugin(BasePlugin):
                      f"Android {static_field('android.os.Build$VERSION', 'RELEASE')}")
         except Exception:
             phone = "unknown phone"
-        copy_to_clipboard(f"{__id__} {__version__}, {phone}\n" + "\n".join(self.journal))
+        copy_to_clipboard(f"{__id__} {__version__}, {phone}, {app_version()}\n"
+                          + "\n".join(self.journal))
         BulletinHelper.show_success(tr("Журнал скопирован", "Log copied"))
 
     # ---------- стабилизация ----------
@@ -1669,7 +1740,7 @@ class RoundCamVivoPlugin(BasePlugin):
         return None, None
 
     def maybe_refresh_reach(self):
-        """Раз в STAB_RECHECK: тумблер tele_reach и какая камера открыта.
+        """Раз в STAB_RECHECK: тумблер tele_lift и какая камера открыта.
 
         Фронталку не трогаем принципиально: телевика там нет, а поднятый зум приблизил бы лицо.
         Если камеру опознать не удалось, считаем её фронтальной — хуже не станет никому."""
@@ -1684,12 +1755,16 @@ class RoundCamVivoPlugin(BasePlugin):
             self.reach_front = True
 
     def refresh_reach(self):
-        """Тумблер tele_reach перечитывается раз в STAB_RECHECK и отмечается в журнале при смене:
-        по этой строке видно, что настройка действительно сохранилась и заработала."""
+        """Тумблер tele_lift перечитывается раз в STAB_RECHECK и отмечается в журнале при смене:
+        по этой строке видно, что настройка действительно сохранилась и заработала.
+
+        С 3.9 он включён по умолчанию (ключ tele_lift, а не tele_reach: сохранённое значение
+        старого тумблера не должно было второй раз похоронить проверку 4.0). Выключенный подъём —
+        это родное поведение приложения, включённый — попытка перешагнуть точку переключения HAL."""
         try:
-            on = bool(self.get_setting("tele_reach", False))
+            on = bool(self.get_setting("tele_lift", True))
         except Exception:
-            on = False
+            on = True
         if on == self.reach_on:
             return
         self.reach_on = on
@@ -1733,15 +1808,17 @@ class RoundCamVivoPlugin(BasePlugin):
         if key == self.zoom_session_key:
             return                      # здесь мы на каждый кадр, так что до рефлексии не доходит
         self.zoom_session_key = key
-        if self.zoom_session_logged < ZOOM_LOG_MAX:
-            self.zoom_session_logged += 1
-            module = self.active_lens()
-            lifted = abs(ratio - self.tele_ratio * (1.0 + TELE_LIFT)) < 0.02 if self.tele_ratio else False
-            self.log_msg("zoom: the camera is told "
-                         + f"{ratio:.2f}x"
-                         + (" (lifted by the plugin)" if lifted else "")
-                         + (f" → the HAL streams module {module}" if module
-                            else " → no lens readout: the app never got an active physical id"))
+        self.zoom_session_min = ratio if self.zoom_session_min is None else min(self.zoom_session_min, ratio)
+        self.zoom_session_max = ratio if self.zoom_session_max is None else max(self.zoom_session_max, ratio)
+        if self.zoom_session_logged >= ZOOM_LOG_MAX:
+            return
+        asked = self.zoom_last_ask
+        if asked is not None and abs(ratio - asked) <= 0.02:
+            return          # ушло ровно то, что просило приложение: вторая строка была бы повтором
+        self.zoom_session_logged += 1
+        tail = (" (the app reported no zoom of its own for it)" if asked is None else
+                f", although the app asked {asked:.2f}x: the plugin lifted it")
+        self.log_msg(f"zoom: the camera is told {ratio:.2f}x{tail}")
 
     def zoom_gate(self, param, where):
         """Измерить зум и, если нужно, поднять его. args[0] — primitive float.
@@ -1767,9 +1844,11 @@ class RoundCamVivoPlugin(BasePlugin):
         key = round(value, 1)                   # 0.1: рампа идёт сотыми и съела бы весь лимит
         if key == self.zoom_key:
             return
+        self.zoom_last_ask = value
         self.zoom_key = key
         self.zoom_logged += 1
         if self.zoom_logged <= ZOOM_LOG_MAX:
+            self.zoom_printed += 1
             self.log_msg(f"zoom: the app asks for {value:.2f}x ({where})")
 
     def lifted_zoom(self, value):
@@ -1795,47 +1874,145 @@ class RoundCamVivoPlugin(BasePlugin):
                          "has to clear that point before the HAL switches to it)")
         return target
 
-    def active_lens(self):
-        """Какой суб-модуль стримит сейчас — из собственного кэша приложения.
+    def arm_lens_probe(self, callback):
+        """Подписаться на результаты камеры, чтобы увидеть, каким суб-модулем она стримит.
 
-        Спросить HAL публично нельзя (3.6 показало «no attribute getActivePhysicalId»), но само
-        приложение читает CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID и складывает его
-        в CameraActiveLens.get(логический id). Если кэш пуст — приложение не смогло поставить свой
-        capture-callback (в exteraGram 13.1.1 Camera2Interop вырезан R8), и это важная находка:
-        слепой не только плагин, слеп и родной переключатель линз."""
-        if not self.tele_cam:
-            return None
+        Вызывается из хука setRepeatingRequest, где вторым аргументом лежит колбэк камеры: имя класса брать
+        нельзя (R8), поэтому метод ищем у самого объекта. Тумблер result_probe выключен по умолчанию:
+        лишняя подписка на класс, который нашли в рантайме, — это ровно тот тип риска, на котором 3.7
+        уехала в безопасный режим. Зато карта «крат -> модуль» закрывает главный вопрос 4.0 без глаз
+        пользователя: если при 3,5x и 8x в ней появляется module 3, HAL переключается сам, и подъёму
+        достаточно перешагнуть найденную границу. Подписка ставится один раз и снимается при выгрузке
+        плагина; при любой неудаче probe_ref становится False и попытка не повторяется."""
+        if callback is None or self.probe_ref is not None:
+            return
+        if not self.get_setting("result_probe", False):
+            return
+        method = None
         try:
-            out = static_call(ACTIVE_LENS, "get", str(self.tele_cam))
-            return None if out is None else str(out)
+            method = self.find_capture_callback(callback.getClass())
         except Exception as e:
-            if self.active_lens_err is None:
-                self.active_lens_err = one_line(e, 70)
-                self.log_once("active-lens", f"zoom: the app's own lens readout is unavailable "
-                                             f"({self.active_lens_err})")
-            return None
+            self.log_once("probe-class", f"lens: the capture callback is not readable ({one_line(e, 60)})")
+        if method is None:
+            self.probe_ref = False
+            self.log_once("probe-none", "lens: this build exposes no onCaptureCompleted(session, "
+                                        "request, result) on the camera callback - the readout is off")
+            return
+        try:
+            self.key_lens = static_field(CAPTURE_RESULT, "LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID")
+            self.key_ratio = static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO")
+        except Exception as e:
+            self.probe_ref = False
+            self.log_msg(f"lens: the keys are not readable here ({one_line(e, 90)}) - the readout is off")
+            return
+        ref = None
+        try:
+            ref = self.hook_method(method, LensResultHook(self))
+        except Exception as e:
+            self.log_once("probe-error", f"lens: the probe hook failed ({one_line(e, 90)})")
+        if ref is None:
+            self.probe_ref = False
+            self.log_once("probe-refused", "lens: the hook on the camera callback was refused - "
+                                          "the readout is off")
+            return
+        self.probe_ref = ref
+        self.log_msg("lens: the plugin now watches the capture results to see which sub-camera streams")
+
+    def find_capture_callback(self, clazz):
+        """onCaptureCompleted на реальном классе колбэка: вверх по иерархии, мосты не берём."""
+        steps = 0
+        while clazz is not None and steps < 8:
+            try:
+                for m in clazz.getDeclaredMethods():
+                    if str(m.getName()) != "onCaptureCompleted" or m.getParameterCount() != 3:
+                        continue
+                    flags = int(m.getModifiers())
+                    if flags & 0x0040 or flags & 0x1000:   # ABSTRACT | SYNTHETIC
+                        continue
+                    try:
+                        m.setAccessible(True)
+                    except Exception:
+                        pass
+                    return m
+                clazz = clazz.getSuperclass()
+                steps += 1
+            except Exception:
+                return None
+        return None
+
+    def observe_capture_result(self, result):
+        """Id модуля из результата съёмки и карта кратов, на которых он стримил."""
+        if result is None or self.probe_ref is False or not self.round_camera_open():
+            return
+        try:
+            module = result.get(self.key_lens)
+            raw = result.get(self.key_ratio)
+            value = float(raw) if raw is not None else None
+        except Exception as e:
+            self.probe_ref = False
+            self.log_msg("lens: the results do not carry the sub-camera id (" + one_line(e, 90)
+                         + ") - the readout is off")
+            return
+        name = str(module) if module is not None else "none"
+        if value is not None and value != value:
+            value = None
+        if value is not None:
+            lo, hi = self.lens_range.get(name, (value, value))
+            self.lens_range[name] = (min(lo, value), max(hi, value))
+        if name == self.lens_last:
+            return
+        self.lens_last = name
+        if self.probe_logged < ZOOM_LOG_MAX:
+            self.probe_logged += 1
+            self.log_msg("lens: the HAL streams module " + name
+                         + (f" at {value:.2f}x" if value is not None else ""))
+
+    def lens_map_summary(self):
+        """Одна строка в конце записки: каким модулем телефон отвечал на какие краты."""
+        if self.probe_ref in (None, False):
+            return
+        if not self.lens_range:
+            self.log_msg("lens map: the capture results carried no sub-camera id at all - this HAL "
+                         "does not tell apps which module streams")
+        else:
+            parts = ", ".join(f"module {m}: {lo:.2f}-{hi:.2f}x"
+                              for m, (lo, hi) in sorted(self.lens_range.items()))
+            if len(self.lens_range) > 1:
+                self.log_msg(f"lens map: {parts} - the HAL switches by itself, so the lift only has "
+                             "to clear the boundary between them")
+            else:
+                self.log_msg(f"lens map: {parts} - one module served the whole zoom range, so the "
+                             "requested ratio is not what picks the lens here")
+        self.lens_range = {}
 
     def zoom_summary(self):
-        """Итог по зуму за открытие камеры: лимит строк мог съесть плато, а нужен именно верх."""
+        """Итог по зуму за открытие камеры: лимит строк мог съесть плато, а нужен именно верх.
+
+        В 3.8 эта строка вела себя хуже, чем её отсутствие: «the camera was told 6.00x» показывала
+        последнее значение щипка,
+        а не плато кнопки 3x, и потому путала. Теперь — диапазон того, что действительно дошло до сессии,
+        и число показанных строк отдельно от числа изменений."""
         lo, hi, nudge = self.zoom_min, self.zoom_max, self.nudge_sets
+        changes, printed = self.zoom_logged, self.zoom_printed
         self.zoom_min = self.zoom_max = None
         self.nudge_sets = 0
         if lo is None:
             return
-        line = (f"zoom summary: the app asked between {lo:.2f}x and {hi:.2f}x "
-                f"({self.zoom_logged} changes)"
-                + (f", the camera was told {self.zoom_session:.2f}x"
-                   if self.zoom_session is not None else ""))
+        line = (f"zoom summary: the app asked for {changes} different values between {lo:.2f}x and "
+                f"{hi:.2f}x ({printed} lines printed)")
+        if self.zoom_session_max is not None:
+            line += (f", the session was told {self.zoom_session_min:.2f}x to "
+                     f"{self.zoom_session_max:.2f}x")
         if self.tele_ratio:
             line += f", the periscope (cam {self.tele_pid}) matches at {self.tele_ratio:.2f}x"
             if nudge:
-                line += f", the plugin lifted {nudge} request{'s' if nudge != 1 else ''} to " \
-                        f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x"
+                lifted = f"{self.tele_ratio * (1.0 + TELE_LIFT):.2f}x"
+                line += f", the plugin lifted {nudge} request{'s' if nudge != 1 else ''} to {lifted}"
             elif hi < self.tele_ratio:
                 line += " — the request stayed below that point, so 3× was a crop of the main sensor"
             else:
-                line += " — the request passed that point: if the frame is still soft, the module " \
-                        "switched but the stream is too small"
+                line += (" — the request passed that point: if the frame is still soft, the "
+                        "module switched but the stream is too small")
         self.log_msg(line)
 
     def apply_request_stabilization(self, builder):
@@ -1988,6 +2165,12 @@ class RoundCamVivoPlugin(BasePlugin):
         self.zoom_session = None
         self.zoom_session_key = None
         self.zoom_session_logged = 0
+        self.zoom_last_ask = None
+        self.zoom_printed = 0
+        self.zoom_session_min = self.zoom_session_max = None
+        self.probe_logged = 0
+        self.lens_last = None
+        self.lens_range = {}
         self.zoom_min = self.zoom_max = None
         self.nudge_sets = 0
         self.reach_off = False
@@ -2196,6 +2379,7 @@ class RoundCamVivoPlugin(BasePlugin):
             if is_closed(t["s"]):
                 self.stab_summary()
                 self.zoom_summary()
+                self.lens_map_summary()
                 self.stop_watch(key, "camera closed")
                 if self.active is not None and self.active.hashCode() == key:
                     self.active = None  # не держим в памяти ни камеру, ни экран записи
