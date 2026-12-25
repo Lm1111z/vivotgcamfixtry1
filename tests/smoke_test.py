@@ -147,7 +147,7 @@ def main():
 
     # metadata
     assert mod.__id__ == "round_cam_vivo"
-    assert mod.__version__ == "1.7"
+    assert mod.__version__ == "1.8"
     assert mod.__category__ == ["media"]
     assert "Vivo" in mod.__name__
 
@@ -240,8 +240,11 @@ def main():
     assert "setPreviewStabilizationEnabled" in names
     assert "isRoundDualAvailable" in names
     assert "getCameraStabilization" in names
+    # the capture-request hook is the last resort: Camera2Interop is stripped from the build
+    assert ("android.hardware.camera2.CaptureRequest$Builder", "set", 2) in registered
+    assert mod.CAPTURE_BUILDER == "android.hardware.camera2.CaptureRequest$Builder"
     assert plugin.absent == ()
-    assert any("version 1.7" in line for line in plugin.journal)
+    assert any("version 1.8" in line for line in plugin.journal)
     assert any("stabilization forced (CameraX native" in line for line in plugin.journal)
     assert any("off while stabilization is on" in line for line in plugin.journal)
     assert any("zoom buttons native" in line for line in plugin.journal)

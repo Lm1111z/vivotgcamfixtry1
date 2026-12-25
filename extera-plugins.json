@@ -7,16 +7,16 @@
     {
       "id": "round_cam_vivo",
       "name": "Round Cam Fix (Vivo)",
-      "version": "1.7",
+      "version": "1.8",
       "file": "round_cam_vivo.plugin",
-      "sha256": "8c8290f08172a23cfe7f5b1d0e5d5418f9b59d8fec9088a732ebe580f305e883",
-      "size": 66513,
+      "sha256": "96a23694fedd754cc7559f666530ea2deb6e6decf81b1d3eb6bf2a6b1d859e71",
+      "size": 73309,
       "description": "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X: стабилизация включается принудительно через Camera2Interop (EIS и OIS, обе камеры), бесшовное переключение камер больше не выключается, кнопки зума остаются родными (телевик на своём месте), не открывшаяся камера перезапускается сама, запись не замирает раз в 10 секунд. Это правка плагина Round Cam Fix (Pixel) 1.2 для Vivo X300 (V2509A, Android 17). Как включить: Настройки AyuGram или exteraGram → Чаты → Камера → Тип камеры: Camera X, в плагине всё уже включено. Если экран настроек не открылся, журнал и сведения о камерах можно скопировать из меню приложения: пункт «Round Cam Fix: журнал и камеры».\n\nEN: Video message camera fix for Vivo X300 and other Camera X phones: stabilization is forced on through Camera2Interop (EIS and OIS, both cameras), seamless camera switching is no longer disabled, the zoom buttons stay native (the telephoto lens sits where the phone put it), a camera that failed to open restarts by itself, recording does not freeze every 10 seconds. A port of Round Cam Fix (Pixel) 1.2 for the Vivo X300 (V2509A, Android 17). How to enable: AyuGram or exteraGram Preferences → Chats → Camera → Camera Type: Camera X, everything in the plugin is already on. If the settings screen does not open, the log and the camera report can be copied from the app menu: “Round Cam Fix: log and cameras”.",
       "author": "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300",
       "category": [
         "media"
       ],
-      "updated_at": "2026-12-25T12:05:35Z",
+      "updated_at": "2026-12-25T12:09:32Z",
       "app_version": ">=13.1.1"
     }
   ]

@@ -1,5 +1,27 @@
 # Изменения
 
+## 1.8 — стабилизация напрямую в запросе камеры
+
+Лог 1.7: `stabilization: the app asked for it on the rear camera` — приложение просит, HAL игнорирует;
+`EIS via Camera2Interop failed (ClassNotFoundException: androidx.camera.camera2.interop.Camera2Interop$Extender)`
+— R8 вырезал класс из сборки exteraGram.
+
+- **Новый хук `CaptureRequest$Builder.set(Key, value)`** (`CaptureKeyHook`, 12-й хук):
+  - при вызове `set` для `CONTROL_VIDEO_STABILIZATION_MODE` значение подменяется на наше
+    (`ON`, если камера его умеет, иначе `PREVIEW_STABILIZATION`) — так порядок вызовов CameraX
+    больше не важен;
+  - при любом другом `set` в тот же билдер добавляются `CONTROL_VIDEO_STABILIZATION_MODE` и
+    `LENS_OPTICAL_STABILIZATION_MODE = ON` (по настройке `ois`);
+  - защита от рекурсии `_INJECTING`, проверка `getAvailableCaptureRequestKeys()` (иначе запрос
+    упал бы с `IllegalArgumentException`), работа только пока кружок открывается/открыт.
+- `capture_stab_mode()` / `ois_available()` — общие проверки возможностей камеры (`apply_optical` тоже
+  ими пользуется).
+- `interop_available()`: класс проверяется один раз, стектрейс больше не попадает в журнал;
+  в начале журнала — `stabilization path: …`.
+- `one_line()`: журнал в одну строку, длинные сообщения обрезаются до 280 символов.
+- Смоук-тест: проверка регистрации хука `CaptureRequest$Builder.set`.
+- Версия 1.8.
+
 ## 1.7 — стабилизация против бесшовного режима
 
 Лог 1.6 с устройства: `stabilization: seamless mode has it off, the app disables it there`, дрожь
