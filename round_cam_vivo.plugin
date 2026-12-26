@@ -17,7 +17,7 @@ __description__ = (
     "from the periscope or a crop. App menu: \"log\" and \"lens readout (on/off)\"."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.18"
+__version__ = "3.19"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
@@ -98,17 +98,11 @@ META_CROP = "android.scaler.cropRegion"
 # не целились. 0,92 = 2,73x: кнопка 3x (на ней приложение просит 2,96x) остаётся внутри,
 # промежуточные значения жеста — нет.
 TELE_BAND = 0.92
-TELE_STREAM_TRIES = 3     # сколько сессий с перископным размером превью пробуем, дальше рычаг закрываем
 # 3.15: итог по кружку на 3×. Меньше такого числа кадров на телевике — это не запись на 3×, а
 # случайный проход зума, и вердикт по нему был бы выдумкой.
 TELE_VERDICT_FRAMES = 15
 # Доля кадров на телевике, которые обязаны прийти с cam 3, чтобы итог назвать «перископом».
 TELE_VERDICT_SHARE = 0.9
-# 3.17: через сколько мс после входа в коридор 3× просим приложение пересобрать превью
-TELE_REBIND_DELAY_MS = 300
-# 3.17: предел пересборок за один запуск приложения. Счётчик неудач растёт только при включённом
-# чтении модулей, поэтому без предела пауза могла бы повторяться при каждом заходе в 3×.
-TELE_REBIND_TOTAL = 6
 NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
 SDK_TIRAMISU = 33
 
@@ -961,13 +955,8 @@ class RoundCamVivoPlugin(BasePlugin):
         self.zoom_max = None
         self.nudge_sets = 0       # сколько запросов подняли до телевика
         self.tele_pid = None      # суб-модуль, похожий на перископ, и его оптический крат
-        self.phys_sizes = {}      # id суб-модуля → размеры потоков, которые он умеет
-        self.cam_sizes = {}       # id логической камеры → размеры, доступные стороннему приложению
-        self.tele_cam = None      # логическая камера, под которой этот модуль нашёлся
-        self.tele_owner = {}      # id суб-модуля → id логической камеры
         self.tele_ratio = 0.0
         self.zoom_last_ask = None   # последняя просьба приложения: по ней видно, подняли ли зум
-        self.zoom_wish = None       # 3.17: то же, но НЕ сбрасывается при пересборке превью (bind_begin)
         self.zoom_printed = 0       # сколько строк про зум действительно показали
         self.zoom_session_min = None
         self.zoom_session_max = None
@@ -976,12 +965,6 @@ class RoundCamVivoPlugin(BasePlugin):
         self.key_ratio = None
         self.key_ask = None         # CONTROL_ZOOM_RATIO как CaptureRequest$Key: читать из запроса
         self.key_crop = None        # SCALER_CROP_REGION: по кропу видно, режет ли HAL кадр сам
-        self.size_calls = 0         # сколько раз приложение пересортировало список размеров
-        self.size_tries = 0         # сколько раз в него ставился перископный размер
-        self.size_fails = 0         # ...и сколько раз после этого модуль так и не сменился
-        self.size_pending = None    # какой размер ждали в этой сессии
-        self.size_closed = False    # рычаг закрыт: больше список не трогаем
-        self.build_previews = 0     # сколько раз приложение пересобрало превью
         self.key_names_done = False  # теги результата: первый ответ камеры
         self.key_names_named = False  # ...и первый ответ, где HAL назвал модуль
         self.lens_seen = 0          # результатов съёмки прочитано
@@ -1002,8 +985,6 @@ class RoundCamVivoPlugin(BasePlugin):
         self.lift_sent_max = None
         self.lens_range = {}        # id модуля -> (мин, макс) крата, на котором он стримил
         self.tele_frames = {}       # id модуля -> кадры записи на крате телевика; сбрасывает round_verdict при закрытии
-        self.tele_rebinds = 0       # 3.17: сколько раз за этот заход в коридор 3× попросили пересборку превью
-        self.tele_rebind_total = 0  # 3.17: сколько пересборок попросили за весь запуск приложения
         self.phys_keys = None     # ключи запроса, доступные для физических камер
         self.reach_on = None      # тумблер tele_lift, перечитывается раз в STAB_RECHECK
         self.reach_front = True   # открыта ли фронталка: по умолчанию «да», то есть не поднимаем
@@ -1080,11 +1061,7 @@ class RoundCamVivoPlugin(BasePlugin):
                      + (", rear 30 fps" if self.get_setting("rear_no_60", False) else "")
                      # по этой строке видно, был ли тумблер включён во время съёмки
                      + ", telephoto lift "
-                     + ("on" if self.get_setting("tele_lift", False) else "off")
-                     # 3.14: по этой строке видно, просил ли плагин перископный размер кадра
-                     + ", periscope size lever "
-                     + ("closed after " + str(TELE_STREAM_TRIES) + " failures" if self.size_closed
-                        else ("on" if self.get_setting("tele_stream", True) else "off")))
+                     + ("on" if self.get_setting("tele_lift", False) else "off"))
         self.log_msg("camera type: " + self.camera_type_name()
                      + " (the plugin works with Camera X only)")
         self.log_msg("app stabilization setting: " + self.app_stabilization())
@@ -1295,10 +1272,6 @@ class RoundCamVivoPlugin(BasePlugin):
                                text=tr("Телевик в упор", "Telephoto at full reach"),
                                subtext=tr("Поднимает запрос зума выше 3×. Выключено: по журналам телефон при этом не переходит на перископ, а только режет основной сенсор. Включите для проверки на другой сборке.",
                                           "Raises the zoom request above 3x. Off: the logs show the phone does not switch to the periscope this way, it only crops the main sensor. Turn on to test another build.")),
-                lambda: Switch(key="tele_stream", default=True,
-                               text=tr("Перископ размером кадра", "Ask for the periscope by size"),
-                               subtext=tr("Только при зуме от 3×: один раз за заход в 3× просит приложение пересобрать превью с размером 4096×3072 (его умеет только перископ). Запись на миг замрёт. На 1× и на фронталке не трогает. Закрывается сам после трёх неудач.",
-                                          "Only at 3x and above: once per visit to 3x it asks the app to rebuild the preview at 4096x3072 (only the periscope offers it). The video pauses for a moment. Left alone at 1x and on the front camera. Closes itself after three misses.")),
                 lambda: Switch(key="round_verdict", default=True,
                                text=tr("Итог по кружку на 3× плашкой", "Verdict banner for 3x round video"),
                                subtext=tr("В конце записи на 3× показывает, снят ли кружок перископом или кропом основного модуля. Нужно чтение модулей.",
@@ -1381,12 +1354,9 @@ class RoundCamVivoPlugin(BasePlugin):
             with_phys, tele = [], []
             for cam_id in ids:
                 try:
-                    before = len(tele)
                     main_line, sub_lines = self.camera_line(manager, cam_id, tele)
                     lines.append(main_line)
                     lines.extend(sub_lines)
-                    for entry in tele[before:]:   # какой логической камере принадлежит модуль
-                        self.tele_owner[str(entry[0])] = str(cam_id)
                     pids, _note = self.camera_shape(manager.getCameraCharacteristics(cam_id))
                     if pids:
                         with_phys.append(f"{cam_id}→{'/'.join(pids)}")
@@ -1399,7 +1369,6 @@ class RoundCamVivoPlugin(BasePlugin):
                 best = max(tele, key=lambda t: t[1]) if tele else None
                 if best:
                     self.tele_pid, self.tele_ratio = best[0], best[1]
-                    self.tele_cam = self.tele_owner.get(str(best[0]))
                 lines.append("zoom verdict: sub-cameras are visible (" + ", ".join(with_phys)
                              + ")"
                              + (f"; telephoto candidate: cam {best[0]} (optical {best[1]:.2f}×, ois "
@@ -1417,27 +1386,8 @@ class RoundCamVivoPlugin(BasePlugin):
                                  "longer silences the other)"
                                  + (f"; phys_keys={self.phys_keys} means the HAL advertises no "
                                     "per-physical request keys" if self.phys_keys == 0 else ""))
-                # 3.13: вопрос «чем заменить крат» закрыт журналом 3.12 — осталась одна ветка,
-                # и её существование проверяется вот этой строкой
-                lines.append("physical-camera APIs: " + self.probe_physical_support())
-                lines.append(self.size_lever_note())
-                lines.append("note: since 3.14 the plugin tries that size — while the zoom is "
-                             "already in the telephoto corridor it moves the periscope-only size to "
-                             "the front of the app's own preview list (never at 1x, never on the "
-                             "front camera, and it closes itself after "
-                             f"{TELE_STREAM_TRIES} sessions without a switch)")
-                try:
-                    cam = str(self.tele_cam or "0")
-                    lines.append(self.probe_vendor_keys(self.characteristics_of(cam), cam))
-                except Exception as e:
-                    lines.append(f"vendor keys: unreadable ({one_line(e, 70)})")
-                lines.append("telephoto verdict: the 3.12 journal on this phone read the module "
-                             "ids straight from the capture results — module 2 served 0.76-10.00x, "
-                             "module 4 served 0.67-1.68x, module 3 never streamed, so the zoom "
-                             "ratio is not what picks the telephoto here. If the lens map of the "
-                             "current session names module 3, that reading is superseded; until "
-                             "then the only lever left is a physical-camera stream, and only if the "
-                             "API and the size above both exist")
+                lines.append("telephoto: 3x is a digital crop of the main module here; the periscope "
+                             "cannot be selected from this app (see CHANGELOG 3.19)")
         except Exception as e:
             lines.append(f"cameras: {e}")
         return " | ".join(lines) if lines else "cameras: not available"
@@ -1514,10 +1464,7 @@ class RoundCamVivoPlugin(BasePlugin):
                 focal, diag = self.focal_of(pc), self.sensor_diag(pc)
                 ois = "on" if OPTICAL_ON in int_list(
                     pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION"))) else "-"
-                mine = []
-                extra = ", " + self.stream_note(pc, mine)
-                if mine:
-                    self.phys_sizes[str(pid)] = set(mine)
+                extra = ", " + self.stream_note(pc)
             else:
                 info = self.sensor_info(chars, pid)
                 if info is not None:
@@ -1552,10 +1499,10 @@ class RoundCamVivoPlugin(BasePlugin):
         return "; ".join(out)
 
     @staticmethod
-    def stream_note(chars, sizes_out=None) -> str:
+    def stream_note(chars) -> str:
         """Потоки превью этой камеры: сколько размеров, самые большие и какая частота на самом
         крупном. Приложение для кружка берёт ~1792×1008, поэтому по max=…@…fps видно, есть ли
-        запас разрешения — единственный оставшийся рычаг резкости на цифровом 3×."""
+        запас разрешения — единственный оставшийся запас резкости на цифровом 3×."""
         try:
             stc = jclass("android.graphics.SurfaceTexture")
             cfg = chars.get(static_field(CAMERA_CHARS, "SCALER_STREAM_CONFIGURATION_MAP"))
@@ -1569,8 +1516,6 @@ class RoundCamVivoPlugin(BasePlugin):
             if not pairs:
                 return "streams=0"
             uniq = sorted(set(pairs), key=lambda wh: wh[0] * wh[1], reverse=True)
-            if sizes_out is not None:
-                sizes_out.extend(uniq)
             fps = "?"
             try:
                 big = [sz for sz in sizes
@@ -1584,106 +1529,7 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception as e:
             return f"streams=? ({one_line(e, 50)})"
 
-    def size_lever_note(self) -> str:
-        """Размеры потоков — последний рычаг после того, как крат не сработал.
 
-        Смысл проверки простой: если перископ умеет размер, которого нет ни у одного другого
-        модуля, И этот размер есть у логической камеры (то есть его вообще можно попросить из
-        приложения), то направление потока на cam 3 существует — остаётся его попросить. Если же
-        уникальных размеров нет или логическая камера их не списокит, то разрешением перископ тоже
-        не достать, и ветку 4.1 можно закрывать без четвёртой попытки на телефоне.
-        Размер кружка (1792×1008) есть у всех модулей — вот почему разрешение само по себе телевик
-        до сих пор не включало."""
-        try:
-            tele = self.phys_sizes.get(str(self.tele_pid)) if self.tele_pid else None
-            rivals = set()
-            for pid, sizes in self.phys_sizes.items():
-                if pid != str(self.tele_pid):
-                    rivals |= sizes
-            if not tele or not rivals:
-                return ("size lever: not measured — this build did not give the plugin two "
-                        "sub-cameras to compare")
-            alone = sorted(tele - rivals, key=lambda wh: wh[0] * wh[1], reverse=True)
-            logical = self.cam_sizes.get(str(self.tele_cam)) or set()
-            top_rival = max(rivals, key=lambda wh: wh[0] * wh[1])
-            shown = ", ".join(f"{w}x{h}" for w, h in alone[:3]) or "no size of its own"
-            line = (f"size lever: module {self.tele_pid} is the only sub-camera offering {shown}; "
-                    f"the other modules top out at {top_rival[0]}x{top_rival[1]}")
-            reachable = [f"{w}x{h}" for w, h in alone if (w, h) in logical][:3]
-            if reachable:
-                line += (f" — and the logical camera does list {' / '.join(reachable)}, so that "
-                         "stream size is the one lever left after the zoom ratio failed")
-            else:
-                line += (" — but none of those sizes is listed by the logical camera the session "
-                         "opens, so no resolution a third-party app can ask for reaches the "
-                         "periscope either")
-            if (1792, 1008) in tele and (1792, 1008) in rivals:
-                line += (" (the circle size 1792x1008 is offered by every module, which is why the "
-                         "stream size never selected the telephoto by itself)")
-            return line
-        except Exception as e:
-            return f"size lever: unreadable ({one_line(e, 60)})"
-
-    def tele_preview_size(self, sizes):
-        """Поставить первым размер, который умеет только перископ, или вернуть None.
-
-        Трогать можно только то, что уже лежит в списке приложения: размер, которого там нет, CameraX
-        не примет, и вместо резкости мы получим отказ открывать камеру. Поэтому ищем пересечение —
-        размер из списка приложения, который есть у cam 3 и нет ни у одного другого модуля. Пустое
-        пересечение — тоже ответ: приложение отфильтровало перископные размеры само."""
-        try:
-            if self.size_closed or not self.get_setting("tele_stream", True):
-                return None
-            session = self.ctx[-1]["s"] if self.ctx else self.active
-            if session is None or is_front(session) or is_dual(session):
-                return None
-            # zoom_wish, а не zoom_last_ask: пересборка превью (bind_begin) сбрасывает последний и из-за
-            # этого в 3.17 перископный размер не ставился ни разу — журнал: «unknown value»
-            asked = self.zoom_wish
-            if not self.tele_ratio or asked is None or asked < self.tele_ratio * TELE_BAND:
-                return None        # приложение ещё не в коридоре телевика
-            tele = self.phys_sizes.get(str(self.tele_pid)) or set()
-            if not tele:
-                return None
-            rivals = set()
-            for pid, ss in self.phys_sizes.items():
-                if pid != str(self.tele_pid):
-                    rivals |= ss
-            alone = tele - rivals
-            if not alone:
-                return None
-            items = list(sizes.toArray())
-            want, pick = None, None
-            for size in items:
-                try:
-                    wh = (jnum(size.getWidth()), jnum(size.getHeight()))
-                except Exception:
-                    continue
-                if wh in alone and (want is None or wh[0] * wh[1] > want[0] * want[1]):
-                    want, pick = wh, size
-            self.size_calls += 1
-            if pick is None:
-                self.log_once("tele-size-none",
-                              "frame size: no size that only the periscope can serve survived the "
-                              "app's own filter, so the preview list cannot ask for module "
-                              + str(self.tele_pid) + " at all")
-                return None
-            self.log_once("tele-size-ask",
-                          "frame size: the app's preview list starts with "
-                          + ", ".join(f"{jnum(z.getWidth())}x{jnum(z.getHeight())}" for z in items[:3])
-                          + f" — the plugin moves {want[0]}x{want[1]} to the front, the largest size "
-                            "in that list only module " + str(self.tele_pid) + " can serve")
-            self.size_tries += 1
-            self.size_pending = want
-            res = new_instance("java.util.ArrayList", sizes)
-            res.remove(pick)
-            res.add(jint(0), pick)
-            if self.ctx:
-                self.ctx[-1]["applied"].add(f"frame {want[0]}x{want[1]}")
-            return res
-        except Exception as e:
-            self.log_once("tele-size", f"frame size: {one_line(e, 80)}")
-            return None
 
     def camera_line(self, manager, cam_id, sink=None):
         chars = manager.getCameraCharacteristics(cam_id)
@@ -1733,10 +1579,7 @@ class RoundCamVivoPlugin(BasePlugin):
                                    ("?" if logical is None else "-")))
         parts.append("concurrent=" + ("yes" if concurrent is not None and concurrent in caps else
                                       ("?" if concurrent is None else "-")))
-        logical_sizes = []
-        parts.append(self.stream_note(chars, logical_sizes))
-        if logical_sizes:
-            self.cam_sizes[str(cam_id)] = set(logical_sizes)
+        parts.append(self.stream_note(chars))
         parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
         return f"camera {cam_id}: " + ", ".join(parts), self.physical_lines(manager, chars, pids, sink)
 
@@ -1804,19 +1647,9 @@ class RoundCamVivoPlugin(BasePlugin):
         return self.active
 
     def remember_selector(self, selector):
-        """buildPreview вызывается каждый раз, когда приложение пересобирает превью.
-
-        По этим строкам видно, есть ли смысл просить перископный размер именно в этом пути: если
-        приложение пересобирает превью только на открытии камеры (крат в этот момент 1.00×), список
-        размеров править бесполезно — надо искать другой момент."""
+        """Какая камера сейчас собирает превью (нужно, чтобы узнать её характеристики для стабилизации)."""
         self.selector = selector
         self.selector_at = now()
-        self.build_previews += 1
-        if self.build_previews <= 3:
-            asked = self.zoom_last_ask
-            self.log_msg("preview rebuild: the app rebuilt the round preview use case "
-                         f"(#{self.build_previews}) while the zoom was at "
-                         + (f"{asked:.2f}x" if asked is not None else "an unknown value"))
 
     def preview_camera_info(self):
         """CameraInfo камеры, для которой прямо сейчас собирается превью, если удалось узнать."""
@@ -2087,7 +1920,6 @@ class RoundCamVivoPlugin(BasePlugin):
         except Exception:
             return
         self.observe_zoom(value, where)
-        self.maybe_tele_rebind(value)
         lifted = self.lifted_zoom(value)
         if lifted is not None:
             param.args[0] = jfloat(lifted)
@@ -2102,52 +1934,13 @@ class RoundCamVivoPlugin(BasePlugin):
         if key == self.zoom_key:
             return
         self.zoom_last_ask = value
-        self.zoom_wish = value
         self.zoom_key = key
         self.zoom_logged += 1
         if self.zoom_logged <= ZOOM_LOG_MAX:
             self.zoom_printed += 1
             self.log_msg(f"zoom: the app asks for {value:.2f}x ({where})")
 
-    def maybe_tele_rebind(self, value):
-        """3.17: зум зашёл в коридор 3× — просим приложение пересобрать превью один раз.
 
-        Перископный размер ставится в список размеров только при сборке превью. Журналы 3.14–3.16
-        показали: приложение собирает превью только при открытии камеры, а зум 3× во время записи
-        ничего не пересобирает. Поэтому один раз за заход в коридор просим перезапуск камеры
-        (rebindCamera — тот же вызов, что плагин делает при сбое). Цена — короткая пауза в записи.
-        Если зум уходит ниже коридора, счётчик сбрасывается: следующий заход снова даст одну попытку."""
-        if value != value or not self.tele_ratio:
-            return
-        if value < self.tele_ratio * TELE_BAND:
-            self.tele_rebinds = 0
-            return
-        if self.tele_rebinds or self.size_closed or not self.get_setting("tele_stream", True):
-            return
-        if self.tele_rebind_total >= TELE_REBIND_TOTAL:
-            self.log_once("tele-rebind-cap", f"frame size: {TELE_REBIND_TOTAL} rebuilds asked this run — "
-                          "no more, so the telephoto stays as it is until the app restarts")
-            return
-        self.tele_rebinds += 1
-        self.tele_rebind_total += 1
-        run_on_ui_thread(lambda: self.tele_rebind(value), TELE_REBIND_DELAY_MS)
-
-    def tele_rebind(self, value):
-        """Сам перезапуск — на UI-потоке, уже после того, как приложение вернулось из setZoomRatio."""
-        session = self.ctx[-1]["s"] if self.ctx else self.active
-        if session is None or is_closed(session) or is_front(session) or is_dual(session):
-            self.log_msg(f"frame size: no rebuild at {value:.2f}x — the round camera is not open on the rear now")
-            return
-        rebind = find_method(SESSION, "rebindCamera")
-        if rebind is None:
-            self.log_msg("frame size: no rebuild — this build has no rebindCamera")
-            return
-        self.log_msg(f"frame size: the zoom reached the telephoto corridor at {value:.2f}x — asking the app "
-                     "to rebuild the preview, so the periscope size can go first (the video may pause)")
-        try:
-            invoke_no_args(rebind, session)
-        except Exception as e:
-            self.log_msg(f"frame size: the rebuild was refused ({one_line(e, 80)})")
 
     def lift_target(self):
         """Крат, который плагин подставляет вместо запроса приложения, или 0.0."""
@@ -2160,7 +1953,7 @@ class RoundCamVivoPlugin(BasePlugin):
 
         Считаем не запросы, а результаты съёмки: lift_stuck растёт, пока камера отвечает не cam 3.
         Потерпели LIFT_PATIENCE кадров — значит эта ступень порога не взяла, идём выше. Когда
-        ступени кончаются, пишем прямым текстом: крат не рычаг, осталась ветка размера потока."""
+        ступени кончаются, пишем прямым текстом: крат не выбирает модуль, 3× остаётся цифровым кропом."""
         if self.lift_locked or self.lift_maxed:
             return
         self.lift_stuck += 1
@@ -2170,8 +1963,8 @@ class RoundCamVivoPlugin(BasePlugin):
         if self.lift_step + 1 >= len(LIFT_LADDER):
             self.lift_maxed = True
             self.log_msg(f"telephoto: even at {self.lift_target():.2f}x the HAL answers module "
-                         f"{module} — the requested ratio is not what picks the lens here, the "
-                         "remaining lever is the stream size")
+                         f"{module} — the requested ratio is not what picks the lens here, so 3× "
+                         "stays a digital crop of the main module")
             return
         previous = self.tele_ratio * LIFT_LADDER[self.lift_step]
         self.lift_step += 1
@@ -2327,80 +2120,7 @@ class RoundCamVivoPlugin(BasePlugin):
                                  "not a single tag outside android.* — this HAL keeps no private "
                                  "result tags for third-party apps"))
 
-    def probe_vendor_keys(self, chars, cam_id) -> str:
-        """Приватные ключи HAL: чем производитель переключает линзы, когда крат молчит.
 
-        `getAvailableCaptureRequestKeys()` по документации включает и вендорные ключи: если Vivo
-        принимает от приложения команду выбора модуля, она лежит рядом с CONTROL_ZOOM_RATIO. Писать
-        ключ в захват-запрос — тот же путь, которым плагин уже пишет стабилизацию, так что механизм
-        проверенный; здесь же только читаем списки, камеру не трогаем. Без этой строки 4.1 остаётся
-        гаданием: можно искать переключатель, которого на этом телефоне нет."""
-        out = []
-        for label, getter in (("request", "getAvailableCaptureRequestKeys"),
-                              ("result", "getAvailableCaptureResultKeys"),
-                              ("static", "getKeys")):
-            try:
-                raw = getattr(chars, getter)()
-            except Exception as e:
-                out.append(f"{label}: unreadable ({one_line(e, 40)})")
-                continue
-            keys = java_items(raw)
-            if not keys:
-                try:
-                    keys = list(raw) if raw is not None else []
-                except Exception:
-                    keys = []
-            names = []
-            for key in keys:
-                try:
-                    tag = str(key.getName())
-                except Exception:
-                    continue
-                if not tag.startswith("android."):
-                    names.append(tag)
-            names = sorted(set(names))
-            out.append(f"{label}: " + (f"{len(keys)} keys, none outside android.*" if not names else
-                                       f"{len(keys)} keys, private: " + ", ".join(names[:5]) +
-                                       (f" (+{len(names) - 5} more)" if len(names) > 5 else "")))
-        return f"vendor keys (camera {cam_id}): " + " | ".join(out)
-
-    def probe_physical_support(self) -> str:
-        """Есть ли в этой сборке API, которым вообще можно направить поток на cam 3.
-
-        Только рефлекция по готовым классам: ничего не вызывается, ничего не хукается, объект камеры
-        не трогается. Вопрос не гипотезе, а карте: журнал 3.12 доказал, что крат перископ не
-        выбирает, и единственная оставшаяся ветка 4.1 — физический поток. Если CameraX умеет
-        setPhysicalCameraId, ветка существует и её можно пробовать; если нет — значит плагин не
-        может этого физически, и сказать так честнее, чем делать четвёртую попытку вслепую."""
-        found = []
-        for label, cls_name, needle, absent_text in (
-                ("CameraSelector.Builder", "androidx.camera.core.CameraSelector$Builder",
-                 "hysicalCamera", "no physical-camera method"),
-                ("ResolutionSelector.Builder",
-                 "androidx.camera.core.resolutionselector.ResolutionSelector$Builder",
-                 "trategy", "no resolution-strategy method"),
-                ("ResolutionStrategy.Builder",
-                 "androidx.camera.core.resolutionselector.ResolutionStrategy$Builder",
-                 "ize", "no size-listing method"),
-                ("Preview.Builder", "androidx.camera.core.Preview$Builder",
-                 "esolution", "no resolution method"),
-                ("OutputConfiguration", "android.hardware.camera2.params.OutputConfiguration",
-                 "hysicalCamera", "no physical-camera method"),
-                ("CaptureRequest.Builder", "android.hardware.camera2.CaptureRequest$Builder",
-                 "hysicalCamera", "no physical-camera method")):
-            try:
-                cls = java_class(cls_name)
-            except Exception:
-                found.append(f"{label}: class absent")
-                continue
-            try:
-                names = {str(m.getName()) for m in cls.getDeclaredMethods()}
-            except Exception as e:
-                found.append(f"{label}: unreadable ({one_line(e, 40)})")
-                continue
-            hits = sorted(n for n in names if needle in n)
-            found.append(f"{label}: " + (", ".join(hits[:3]) if hits else absent_text))
-        return "; ".join(found)
 
     def observe_crop(self, result, value):
         """Кроп кадра — второй, независимый от id модуля признак того, какой сенсор стримит."""
@@ -2566,7 +2286,7 @@ class RoundCamVivoPlugin(BasePlugin):
         self.log_msg(f"lens: {self.lens_seen} capture results were read — "
                      "none of them named a sub-camera: this HAL does not report which module "
                      "streams, so the ladder cannot be driven by the zoom ratio; the remaining "
-                     "levers are the crop readout above and the stream size")
+                     "so 3× stays a digital crop of the main module")
 
     def lens_map_summary(self):
         """Одна строка в конце записки: каким модулем телефон отвечал на какие краты."""
@@ -2583,24 +2303,6 @@ class RoundCamVivoPlugin(BasePlugin):
                               for m, (lo, hi) in sorted(named.items()))
             top = (f"{self.zoom_session_max:.2f}x" if self.zoom_session_max is not None
                    else "the top of the range")
-            if self.size_pending is not None and self.tele_pid not in self.lens_range:
-                # перископный размер стоял первым, а модуль так и не назвал cam 3 — считаем отказ
-                self.size_fails += 1
-                self.log_msg("frame size: the preview was bound at "
-                             f"{self.size_pending[0]}x{self.size_pending[1]} and the HAL still "
-                             "answered "
-                             + (f"module {sorted(named)[0]}" if named else "no module at all")
-                             + f" ({self.size_fails} of {TELE_STREAM_TRIES} such sessions)")
-                if self.size_fails >= TELE_STREAM_TRIES:
-                    self.size_closed = True
-                    try:
-                        self.set_setting("tele_stream", False)
-                    except Exception:
-                        pass
-                    self.log_msg("frame size: the size lever is closed — the periscope-only stream "
-                                 f"was asked for {TELE_STREAM_TRIES} times and never came, so the "
-                                 "app's preview list is left alone from now on")
-            self.size_pending = None
             if "none" in self.lens_range and self.lens_range != named:
                 # «none» — это фронталка: у неё нет логической камеры, в карте модулей её быть не должно
                 self.log_msg("lens map: results with no module id (the front camera has no logical "
@@ -2900,23 +2602,12 @@ class RoundCamVivoPlugin(BasePlugin):
 
     # ---------- размер кадра, частота, кнопки зума ----------
     def preview_sizes(self, sixty, sizes):
-        """Порядок размеров превью: хак 1280×720 для Pixel и попытка перископного размера.
+        """Порядок размеров превью: хак 1280×720 для Pixel (uw_720p).
 
-        Два разных вмешательства в один и тот же список приложения:
-        - uw_720p (только Pixel 11 Pro): 1280×720 вместо 1792×1008, иначе ширик теряет кадры;
-        - tele_stream (с 3.14): первым ставится размер, который из всех модулей умеет только
-          перископ. Журнал 3.13 закрыл крат (линзу он не выбирает), но размеры 4096×3072 и
-          4096×2304 логическая камера списокит — направление потока остаётся единственной живой
-          веткой 4.1.
-        Только для тыловой камеры и только когда приложение уже в коридоре телевика: на 1× список
-        не трогается, иначе кружок стал бы кадром с 70 мм вместо обещанного обзора."""
+        1280×720 вместо 1792×1008, иначе ширик на Pixel 11 Pro теряет кадры."""
         s = self.ctx[-1]["s"] if self.ctx else self.active
         if s is None or is_dual(s):
             return None
-        if sizes is not None:
-            tele = self.tele_preview_size(sizes)
-            if tele is not None:
-                return tele
         if is_front(s) or not self.get_setting("uw_720p", False):
             return None
         if sixty is None or sixty.isEmpty() or sizes is None:
