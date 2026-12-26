@@ -1,148 +1,57 @@
 __id__ = "round_cam_vivo"
 __name__ = "Round Cam Fix (Vivo)"
 __description__ = (
-    "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X. Стабилизация: плагин пишет "
-    "в запрос камеры те же ключи, что Camera2-путь приложения (оптика включена, электронная выключена), "
-    "и дрожание кадра пропадает. Кнопки зума остаются родными, фронталка и бесшовное переключение не "
-    "ломаются, не открывшаяся камера перезапускается сама. Телевик: по журналам кнопка 3× на Vivo X300 "
-    "берёт основной модуль с кропом, а не перископ 3× (70 мм). Плагин пишет в журнал, каким модулем "
-    "отвечает камера, и после записи на 3× показывает, снят ли кружок перископом или кропом. "
-    "Меню приложения: «журнал» и «чтение модулей (вкл/выкл)».\n\n"
-    "EN: Video message camera fix for Vivo X300 and other Camera X phones. Stabilization: the plugin "
-    "writes the same keys into the camera request as the app's Camera2 path (optics on, electronic off), "
-    "which stops the frame from shaking. The zoom buttons stay native, the front camera and seamless "
-    "switching keep working, and a camera that fails to open restarts itself. Telephoto: according to "
-    "the logs, the 3x button on Vivo X300 uses the main module with a crop, not the 3x periscope (70 mm). "
-    "The plugin logs which module streams and, after a 3x recording, shows whether the round video came "
-    "from the periscope or a crop. App menu: \"log\" and \"lens readout (on/off)\"."
+    "RU: Стабилизирует видео кружков на задней камере в режиме Camera X; в настройках можно включить 30 FPS на тылу.\n\n"
+    "EN: Stabilizes video messages on the rear camera in Camera X; the settings can switch the rear camera to 30 FPS."
 )
 __author__ = "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300"
-__version__ = "3.19"
+__version__ = "3.20"
 __min_version__ = "13.1.1"
 __category__ = ["media"]
 
 import time
 from datetime import datetime
 
-from android_utils import copy_to_clipboard, run_on_ui_thread
+from android_utils import copy_to_clipboard
 from base_plugin import BasePlugin, MethodHook
-from java import jarray, jclass, jfloat, jint
+from java import jarray, jclass, jint
 from ui.bulletin import BulletinHelper
 
 # Настройки и пункт меню — в try/except: если в этой версии приложения чего-то нет,
-# хуки камеры всё равно должны встать. Selector не используем совсем: в 1.3 из-за него
-# экран настроек падал целиком (у него нет параметра subtext).
+# хуки камеры всё равно должны встать.
 try:
-    from ui.settings import Divider, Header, Switch, Text
+    from ui.settings import Header, Switch, Text
 except Exception:
-    Divider = Header = Switch = Text = None
+    Header = Switch = Text = None
 
 try:
     from base_plugin import MenuItemData, MenuItemType
 except Exception:
     MenuItemData = MenuItemType = None
 
-SESSION = "com.exteragram.messenger.camera.CameraXSession"
-ROUND_VIEW = "org.telegram.ui.Components.InstantCameraView"
-CONFIG = "com.exteragram.messenger.ExteraConfig"
-LENS_STOPS = "com.exteragram.messenger.camera.CameraLensStops"
-PYOBJECT = "com.chaquo.python.PyObject"
 
-# Стабилизация: билдер превью CameraX и мост к Camera2.
-PREVIEW_BUILDER = "androidx.camera.core.Preview$Builder"
-PREVIEW_STABILIZATION = "setPreviewStabilizationEnabled"
-EXTENDABLE_BUILDER = "androidx.camera.core.ExtendableBuilder"
-CAMERA2_INTEROP = "androidx.camera.camera2.interop.Camera2Interop$Extender"
+SESSION = "com.exteragram.messenger.camera.CameraXSession"
+CONFIG = "com.exteragram.messenger.ExteraConfig"
 CAMERA2_INFO = "androidx.camera.camera2.interop.Camera2CameraInfo"
 CAMERA_CHARS = "android.hardware.camera2.CameraCharacteristics"
 CAPTURE_REQUEST = "android.hardware.camera2.CaptureRequest"
-CAMERA_METADATA = "android.hardware.camera2.CameraMetadata"
 CAMERA_DEVICE = "android.hardware.camera2.CameraDevice"
-CAPTURE_SESSION = "android.hardware.camera2.CameraCaptureSession"
-# Запомнить дорогого: android.hardware.camera2.CaptureRequest$Builder не хукается — вообще.
-# 2.x: хук на set() дал нативный краш. 3.7: хук на build() — приложение вылетело в безопасный
-# режим, причём при выключенном тумблере подъёма зума, то есть умер сам перехват метода.
-# Зум правится в классах приложения: CameraLensSwitcher.setZoom и CameraXSession.setZoomRatio.
-# мишень проверена и снята: в стоящей на телефоне сборке setZoom не найден, а CameraActiveLens не
-# загружается (журнал 3.8). Исходники 13.1.1 не выкладывались, а в 13.2.2 оба класса есть —
-# значит, читающий модуль код приложения появился позже и рассчитывать на него нельзя
-LENS_SWITCHER = "com.exteragram.messenger.camera.CameraLensSwitcher"
-CAPTURE_RESULT = "android.hardware.camera2.CaptureResult"
 
-# CameraMetadata: LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1 (в 1.5 было наоборот)
+# CameraMetadata: LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1
 LENS_FACING_FRONT = 0
 LENS_FACING_BACK = 1
 STAB_OFF = 0                    # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
 STAB_ON = 1                     # CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-STAB_PREVIEW = 2                # ..._MODE_PREVIEW_STABILIZATION, с Android 13
 OPTICAL_ON = 1                  # CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
 STAB_RECHECK = 0.5              # с, как часто в горячем пути проверяем, не закрылась ли камера
-ZOOM_LOG_MAX = 26               # сколько раз за открытие камеры показать запрос зума в журнале
-# Ступени подъёма: множитель к оптическому отношению перископа. Журналы 3.9 и 3.10 показали, что
-# 3,33x (1,12) уходит в захват-запрос, а телевик всё равно не включается — значит порог Vivo выше,
-# и подбирать его вслепую по одному значению нельзя. Плагин сам поднимается по ступеням, пока
-# результаты съёмки не скажут, что HAL перешёл на cam 3 (или пока ступени не кончатся).
-LIFT_LADDER = (1.12, 1.25, 1.45, 1.70, 2.00)
-TELE_LIFT = LIFT_LADDER[0]      # на сколько выше оптического отношения модуля поднять запрос зума
-LIFT_PATIENCE = 60              # сколько результатов подряд на нашей ступени ждём смены модуля
-PROBE_CRASH_WINDOW = 180.0      # сек: не закрытая за это время сессия считается аварийной
-# Имена тегов метаданных. Нужны, чтобы собрать CaptureResult$Key самим: журнал 3.11 показал на
-# живой ошибке, что ключи CaptureRequest и CaptureResult не взаимозаменяемы, а у CaptureResult
-# ключа крата может и не быть вовсе.
-CAPTURE_RESULT_KEY = "android.hardware.camera2.CaptureResult$Key"
-META_ACTIVE_ID = "android.logicalMultiCamera.activePhysicalId"
-META_ZOOM_RATIO = "android.control.zoomRatio"
-META_CROP = "android.scaler.cropRegion"
-# С какого запроса считаем, что человек целился в телевик. Полоса 0,80 (то есть 2,38×) из журнала
-# 3.9 затягивала в 3,33× весь щипок вокруг 2,4×: 401 поднятый запрос за запись там, где в телевик
-# не целились. 0,92 = 2,73x: кнопка 3x (на ней приложение просит 2,96x) остаётся внутри,
-# промежуточные значения жеста — нет.
-TELE_BAND = 0.92
-# 3.15: итог по кружку на 3×. Меньше такого числа кадров на телевике — это не запись на 3×, а
-# случайный проход зума, и вердикт по нему был бы выдумкой.
-TELE_VERDICT_FRAMES = 15
-# Доля кадров на телевике, которые обязаны прийти с cam 3, чтобы итог назвать «перископом».
-TELE_VERDICT_SHARE = 0.9
-NO_PLAN = object()              # план стабилизации посчитан: писать в запрос нечего
-SDK_TIRAMISU = 33
-
-POLL_START_MS = 250          # опрос, пока камера открывается
-POLL_WATCH_MS = 500          # опрос, пока камера работает
-POLL_ERRORS = 5              # столько ошибок опроса подряд — перестаём наблюдать
-START_TIMEOUT = 2.0          # с: камера не открылась — перезапуск
-ERROR_GRACE_START = 0.5      # с: камера закрылась с ошибкой при открытии — перезапуск
-ERROR_GRACE_WATCH = 2.0      # с: камера закрылась с ошибкой во время записи — перезапуск
-REOPEN_GRACE_WATCH = 5.0     # с: CameraX сама переоткрывает камеру — ждём дольше, потом перезапуск
-MAX_RETRIES = 2              # перезапусков подряд, потом ждём до следующего успешного открытия
-WATCH_LIMIT = 300            # с: дольше одну камеру не наблюдаем
-SWEEP_DEFER_LIMIT = 300      # с: дольше уборку памяти подряд не откладываем
-UW_PREVIEW = (1280, 720)     # ширик в 60 FPS: с кадром 1792×1008 Pixel 11 Pro теряет 4–8 кадров в секунду
 JOURNAL_LINES = 200
+NO_PLAN = object()              # план посчитан: писать в запрос нечего
 
-ERR_NAMES = {
-    1: "too many cameras open",
-    2: "camera in use",
-    3: "failure, CameraX is recovering",
-    4: "stream configuration error",
-    5: "camera disabled",
-    6: "fatal error",
-    7: "Do Not Disturb mode",
+# Методы объявлены в публичном абстрактном классе, а выполняются в скрытой реализации.
+# Хук на абстрактное объявление вызовы не перехватывает, поэтому сначала ищем в реализации.
+IMPL_CLASSES = {
+    CAMERA_DEVICE: ("android.hardware.camera2.impl.CameraDeviceImpl",),
 }
-BUSY_ERRORS = (1, 2, 3)      # CameraX сама повторит открытие, когда камера освободится
-HOPELESS_ERRORS = (5, 7)     # перезапуск не поможет: камера запрещена системой
-
-# Чего может не быть в другой версии приложения и какой выключатель тогда скрыть.
-# Остальные функции от этого не зависят; None — просто пропустить хук.
-OPTIONAL = {
-    "opticalZoomRatios": "tele_stop",
-    "sweepNative": "defer_sweep",
-    "build": "force_stab",
-    "buildPreview": None,
-    "setPreviewStabilizationEnabled": None,
-    "createCaptureRequest": "force_stab",
-}
-
-DUAL_AS_APP, DUAL_OFF, DUAL_ON = 0, 1, 2
 
 
 def now():
@@ -161,6 +70,7 @@ def tr(ru, en):
 # ---------- закрытые поля и методы приложения ----------
 _class_cache = {}
 _field_cache = {}
+_static_cache = {}
 
 
 def app_context():
@@ -173,15 +83,6 @@ def java_class(name):
         k = jclass("java.lang.Class").forName(name, False, app_context().getClassLoader())
         _class_cache[name] = k
     return k
-
-
-# Методы объявлены в публичном абстрактном классе, а выполняются в скрытой реализации.
-# Хук на абстрактное объявление вызовы не перехватывает, поэтому сначала ищем в реализации.
-IMPL_CLASSES = {
-    CAMERA_DEVICE: ("android.hardware.camera2.impl.CameraDeviceImpl",),
-    # CameraCaptureSession тоже абстрактный: setRepeatingRequest выполняется в его реализации
-    CAPTURE_SESSION: ("android.hardware.camera2.impl.CameraCaptureSessionImpl",),
-}
 
 
 def find_method(cls_name, method_name, nparams=0):
@@ -198,13 +99,6 @@ def find_method(cls_name, method_name, nparams=0):
         except Exception:
             continue
     return None
-
-
-def invoke_no_args(method, obj):
-    try:
-        return method.invoke(obj)
-    except TypeError:
-        return method.invoke(obj, jarray(jclass("java.lang.Object"))([]))
 
 
 def get_field(obj, name):
@@ -240,20 +134,8 @@ def jnum(v) -> int:
         return int(v.intValue())
 
 
-def sdk_int() -> int:
-    try:
-        return jnum(static_field("android.os.Build$VERSION", "SDK_INT"))
-    except Exception:
-        return 0
-
-
 def java_items(value) -> list:
-    """Java-массив или коллекция → список Python-объектов.
-
-    Через java.lang.reflect.Array читаются только массивы. getPhysicalCameraIds() отдаёт
-    java.util.Set, и раньше такой вызов молча превращался в пустой список — из-за этого журнал
-    3.2 и 3.3 врал про «physical=none» на телефоне, который объявляет LOGICAL_MULTI_CAMERA.
-    Поэтому добавлены обход через iterator() и toArray()."""
+    """Java-массив или коллекция → список Python-объектов."""
     out = []
     if value is None:
         return out
@@ -288,15 +170,8 @@ def int_list(value) -> list:
     return [jnum(v) for v in java_items(value)]
 
 
-_static_cache = {}
-
-
 def static_field(cls_name, field_name):
-    """Статическое поле Java-класса.
-
-    Class.forName(...) (наша java_class) отдаёт java.lang.Class без статиков — на этом
-    падала 1.4 («'Class' object has no attribute 'LENS_FACING'»). Поэтому читаем через
-    рефлексию: Field.get(null)."""
+    """Статическое поле Java-класса: читаем через рефлексию, Field.get(null)."""
     key = (cls_name, field_name)
     field = _static_cache.get(key)
     if field is None:
@@ -360,113 +235,6 @@ def new_instance(cls_name, *args):
         return ctor.newInstance(jarray(jclass("java.lang.Object"))(list(args)))
 
 
-# Номера REQUEST_AVAILABLE_CAPABILITIES_* между версиями Android меняются (в сети гуляют и 11,
-# и 17, и 18 для LOGICAL_MULTI_CAMERA), поэтому значения читаем из самого CameraMetadata.
-CAP_NAMES = (
-    "BACKWARD_COMPATIBLE", "MANUAL_SENSOR", "MANUAL_POST_PROCESSING", "AUTO_FLASH", "MOTOR",
-    "SCENE_MODES", "HOT_PIXEL", "SENSOR_PATTERN", "BURST_CAPTURE", "CLIENT",
-    "READ_SENSOR_SETTINGS", "HIGH_SPEED_VIDEO", "COLOR_CORRECTION", "PRIVATE",
-    "YUV_REPROCESSING", "PRIVATE_REPROCESSING", "CONCURRENT_CAMERA", "EXTENDED_MAX_ZOOM_RATIO",
-    "ULTRA_HIGH_RESOLUTION_SENSOR", "LOGICAL_MULTI_CAMERA", "MONOCHROME", "COLOR_SPACE_PROFILES",
-    "SENSOR_PROFILE", "STREAM_USE_CASE", "DYNAMIC_RANGE_TEN_BIT", "DEPTH_OUTPUT",
-)
-_caps = [None]  # имя константы → её числовое значение
-
-
-CAP_PREFIX = "REQUEST_AVAILABLE_CAPABILITIES_"
-
-
-def cap_values() -> dict:
-    """имя возможности → её числовое значение, как его знает этот Android.
-
-    Номера констант между версиями менялись (в 3.3 я насчитал logical_multi_camera от 18 «по
-    памяти» и попал мимо), поэтому сначала перечисляем поля CameraMetadata, и только если
-    рефлексию достать не удалось — опускаемся до заготовленного списка имён."""
-    if _caps[0] is None:
-        found = {}
-        try:
-            for field in java_class(CAMERA_METADATA).getFields():
-                name = str(field.getName())
-                if not name.startswith(CAP_PREFIX):
-                    continue
-                key = name[len(CAP_PREFIX):]
-                try:
-                    value = int(field.get(None))
-                except Exception:
-                    continue
-                found.setdefault(key, value)
-        except Exception:
-            found = {}
-        if not found:
-            for name in CAP_NAMES:
-                try:
-                    found[name] = int(static_field(CAMERA_METADATA, CAP_PREFIX + name))
-                except Exception:
-                    continue
-        _caps[0] = found
-    return _caps[0]
-
-
-def cap_names(caps) -> str:
-    """Список возможностей камеры человекочитаемыми именами; неизвестные номера — как n<число>.
-
-    Дубли уходят из строки, но остаются видны: в журнале 3.6 у обеих камер Vivo HAL перечислил
-    возможность 4 дважды (`yuv_reprocessing` в списке встречалось два раза). Это либо правка HAL,
-    либо наш читатель массива — молча убрать дубль значило бы оставить след недосказанным."""
-    m = {v: k.lower() for k, v in cap_values().items()}
-    out, extra = [], 0
-    for c in caps:
-        try:
-            name = m.get(int(c), f"n{int(c)}")
-        except Exception:
-            name = "?"
-        if name in out:
-            extra += 1
-            continue
-        out.append(name)
-    if not out:
-        return "-"
-    return ",".join(out) + (f" (+{extra} repeated by the HAL)" if extra else "")
-
-
-def key_family(key) -> str:
-    """К какому классу ключей принадлежит объект: "request", "result" или "unknown".
-
-    CaptureResult.get() принимает только CaptureResult$Key, CaptureRequest.get() — только
-    CaptureRequest$Key. Журнал 3.11: подписка умерла именно здесь — ключ крата достали с
-    CaptureRequest и сунули в результат, и вместе с кратом погиб id модуля, то есть ровно тот
-    ответ, ради которого всё и ставилось. Если тип определить нечем (тестовый двойник, странный
-    враппер), считаем family unknown и пробуем читать: пусть лучше откажет сам Java."""
-    name = java_type_name(key)
-    if "CaptureRequest" in name:
-        return "request"
-    if "CaptureResult" in name:
-        return "result"
-    return "unknown"
-
-
-def result_key(field_name, meta_name, value_class):
-    """Ключ CaptureResult: сначала готовая константа, потом сборка Key(name, type) самим.
-
-    CaptureResult$Key — публичный вложенный класс с конструктором (String, Class), так что тег
-    можно прочитать и без константы. Если ни один путь не дал ключ нужного семейства, возвращаем
-    None — вызывающий обязан сказать об этом вслух, а не молча читать чужим ключом."""
-    found = None
-    try:
-        found = static_field(CAPTURE_RESULT, field_name)
-    except Exception:
-        found = None
-    if found is not None and key_family(found) != "request":
-        return found
-    try:
-        built = new_instance(CAPTURE_RESULT_KEY, meta_name, java_class(value_class))
-    except Exception:
-        built = None
-    if built is not None:
-        return built
-    return found if found is not None and key_family(found) != "request" else None
-
-
 def java_type_name(obj) -> str:
     """Фактический Java-класс значения: по нему видно, чем SDK упаковал int."""
     if obj is None:
@@ -497,8 +265,8 @@ def boxed(value):
     """int как java.lang.Integer — иначе камера его не принимает.
 
     CaptureRequest.Builder.set(Key<T>, T) смотрит на фактический класс значения, а Python int
-    через SDK доезжает как java.lang.Long: «java.lang.Long cannot be cast to java.lang.Integer»,
-    ровно это и было в журнале 2.4. Пробуем упаковки по очереди и проверяем результат."""
+    через SDK доезжает как java.lang.Long: «java.lang.Long cannot be cast to java.lang.Integer».
+    Пробуем упаковки по очереди и проверяем результат."""
     if _box_way[0] is not None:
         for name, make in _box_ways(value):
             if name != _box_way[0]:
@@ -523,38 +291,8 @@ def boxed(value):
     return jint(value)
 
 
-_interop_state = [None]  # None — ещё не проверяли, False — класса нет, True — есть
-
-
-def interop_available() -> bool:
-    """Есть ли в этой сборке Camera2Interop. В exteraGram 13.1.1 R8 вырезал его как неиспользуемый."""
-    if _interop_state[0] is None:
-        try:
-            java_class(CAMERA2_INTEROP)
-            _interop_state[0] = True
-        except Exception:
-            _interop_state[0] = False
-    return bool(_interop_state[0])
-
-
-def camera2_extender(builder):
-    """Camera2Interop.Extender поверх билдера CameraX: даёт доступ к ключам Camera2.
-
-    Возвращает (extender, ошибка): по ошибке видно, почему в сборке его нет."""
-    if not interop_available():
-        return None, "Camera2Interop is not in this build"
-    try:
-        return new_instance(CAMERA2_INTEROP, builder), None
-    except Exception as e:
-        return None, f"{type(e).__name__}: {e}"
-
-
 def app_version() -> str:
-    """Версия самого приложения, а не плагина.
-
-    Журнал 3.8 построился ровно на этом промахе: CameraLensSwitcher и CameraActiveLens есть в
-    выложенных исходниках 13.2.2, а на телефоне стоит сборка, где их нет, — отсюда «missing: setZoom»
-    и негрузящийся класс. Без строки про версию приложения такие выводы снова будут гаданием."""
+    """Версия самого приложения, а не плагина."""
     try:
         ctx = app_context()
         info = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0)
@@ -565,42 +303,12 @@ def app_version() -> str:
 
 def one_line(text, limit=280) -> str:
     """Одна строка без переводов и длинных стектрейсов: журнал должен читаться глазами."""
-    out = " | ".join(str(text).replace("\r", " ").replace("\t", " ").strip().splitlines()[:3]) \
-        if "\n" in str(text) else str(text)
-    out = out.replace("\r", " ").replace("\t", " ").replace("\n", " | ")
+    out = str(text).replace("\r", " ").replace("\t", " ").replace("\n", " | ")
     out = " ".join(out.split())
     return out[:limit] + ("…" if len(out) > limit else "")
 
 
-def set_request_option(extender, key, value) -> bool:
-    """Extender.setCaptureRequestOption(Key, T): T стирается в Object, поэтому пробуем
-    и прямой вызов, и через рефлексию — Chaquopy не всегда находит обобщённый метод."""
-    try:
-        extender.setCaptureRequestOption(key, boxed(value))
-        return True
-    except Exception:
-        pass
-    try:
-        method = None
-        for candidate in extender.getClass().getMethods():
-            if candidate.getName() == "setCaptureRequestOption" and candidate.getParameterCount() == 2:
-                method = candidate
-                break
-        if method is None:
-            return False
-        method.setAccessible(True)
-        method.invoke(extender, key, boxed(value))
-        return True
-    except Exception:
-        return False
-
-
 # ---------- состояние камеры ----------
-def is_dual(session) -> bool:
-    """Бесшовный режим приложения: открыты обе камеры. В него плагин не вмешивается."""
-    return jbool(get_field(session, "isDualMode"))
-
-
 def is_front(session) -> bool:
     return jbool(get_field(session, "isFrontface"))
 
@@ -610,39 +318,10 @@ def is_closed(session) -> bool:
     return lifecycle is None or lifecycle.getLifecycle().getCurrentState().name() == "DESTROYED"
 
 
-def cam_state(cam):
-    """(тип, код ошибки, описание) состояния камеры CameraX."""
-    if cam is None:
-        return None, None, "camera is not bound"
-    st = cam.getCameraInfo().getCameraState().getValue()
-    if st is None:
-        return None, None, "state is unknown"
-    kind = st.getType().name()
-    err = st.getError()
-    if err is None:
-        return kind, None, kind
-    code = err.getCode()
-    return kind, code, f"{kind}, error {code} ({ERR_NAMES.get(code, '?')})"
-
-
-def is_broken(kind, err) -> bool:
-    """Камера закрыта или сломана, и сама CameraX её не переоткроет."""
-    if kind is None or kind == "CLOSED":
-        return True
-    return err is not None and err not in BUSY_ERRORS
-
-
-def hal_ready() -> bool:
-    """Камеры видны системе. Когда падает системный модуль камеры, список пустеет на несколько секунд."""
-    try:
-        return len(java_items(app_context().getSystemService("camera").getCameraIdList())) > 0
-    except Exception:
-        return True
-
-
 # ---------- перехваты ----------
 class RebindHook(MethodHook):
-    """CameraXSession.rebindCamera(): открытие камеры, переключение и перезапуск."""
+    """CameraXSession.rebindCamera(): открытие камеры кружка. Между началом и концом плагин
+    знает, что кружок открывается, и только тогда трогает запрос камеры."""
 
     def __init__(self, plugin):
         self.plugin = plugin
@@ -654,46 +333,9 @@ class RebindHook(MethodHook):
         self.plugin.bind_end(param.thisObject)
 
 
-class ConfigGetterHook(MethodHook):
-    """ExteraConfig.getExtendedFramesPerSecond(): пока открывается фронталка, отвечаем «выключено».
-    В остальное время, в том числе на экране настроек, приложение видит настоящее значение."""
-
-    def __init__(self, plugin, key, label, default, rear_key=None, rear_label=None):
-        self.plugin = plugin
-        self.key = key
-        self.label = label
-        self.default = default
-        self.rear_key = rear_key
-        self.rear_label = rear_label or label
-
-    def before_hooked_method(self, param):
-        try:
-            if not self.plugin.ctx:
-                return
-            c = self.plugin.ctx[-1]
-            if is_dual(c["s"]):
-                return
-            if is_front(c["s"]):
-                if self.plugin.get_setting(self.key, self.default):
-                    param.setResult(False)
-                    c["applied"].add(self.label)
-                return
-            if self.rear_key and self.plugin.get_setting(self.rear_key, False):
-                param.setResult(False)
-                c["applied"].add(self.rear_label)
-        except Exception as e:
-            self.plugin.log_once(self.key, f"{self.label}: {e}")
-
-
-class StabilizationConfigHook(MethodHook):
-    """ExteraConfig.getCameraStabilization(): пока открывается камера кружка, отвечаем «выключено».
-
-    Приложению стабилизация больше не нужна: CameraX ставит в запрос только
-    PREVIEW_STABILIZATION, который этот телефон игнорирует, а когда он что-то пишет в запрос,
-    плагину приходится спорить с ним за тот же ключ (в 1.8 и 2.0 это валило камеру).
-    Поэтому CameraX отводим в сторону, а ключи ставим сами — ровно как рабочий путь Camera2.
-
-    На экране настроек приложение видит настоящее значение: ctx там пуст."""
+class RearFpsHook(MethodHook):
+    """ExteraConfig.getExtendedFramesPerSecond(): пока открыта задняя камера кружка и тумблер
+    включён, отвечаем «выключено» — тыл пойдёт в 30 FPS. Экран настроек видит настоящее значение."""
 
     def __init__(self, plugin):
         self.plugin = plugin
@@ -703,197 +345,45 @@ class StabilizationConfigHook(MethodHook):
             if not self.plugin.ctx:
                 return
             c = self.plugin.ctx[-1]
-            if not self.plugin.get_setting("force_stab", True):
+            if is_front(c["s"]) or not self.plugin.get_setting("rear_no_60", False):
                 return
-            if is_dual(c["s"]):
-                return  # в бесшовном режиме приложение всё равно гасит её само
+            param.setResult(False)
+            c["applied"].add("30 FPS on the rear")
+        except Exception as e:
+            self.plugin.log_once("fps-hook", f"30 FPS on the rear: {e}")
+
+
+class StabilizationConfigHook(MethodHook):
+    """ExteraConfig.getCameraStabilization(): пока открывается задняя камера кружка, отвечаем
+    «выключено». Иначе CameraX сама пишет в запрос свою стабилизацию, и плагин спорит с ней
+    за тот же ключ. Фронталку не трогаем — она остаётся как в приложении."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if not self.plugin.ctx:
+                return
+            c = self.plugin.ctx[-1]
+            if is_front(c["s"]):
+                return
             param.setResult(False)
             c["applied"].add("CameraX out of the way")
         except Exception as e:
             self.plugin.log_once("stab-config", f"stabilization setting: {e}")
 
 
-class PreviewStabilizationHook(MethodHook):
-    """Preview.Builder.setPreviewStabilizationEnabled(boolean): ставим true, если камера это умеет.
-
-    Это родной путь CameraX: он сам добавляет CONTROL_VIDEO_STABILIZATION_MODE =
-    PREVIEW_STABILIZATION в запрос — и в обычном режиме, и в бесшовном, где приложение
-    всегда передаёт false."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def before_hooked_method(self, param):
-        try:
-            self.plugin.watch_preview_stabilization(param)
-        except Exception as e:
-            self.plugin.log_once("stab-preview", f"preview stabilization: {e}")
-
-
 class DualAvailableHook(MethodHook):
-    """CameraXSession.isRoundDualAvailable(Context): можно ли открыть обе камеры сразу.
-    Как в приложении, всегда выключено или всегда включено — по настройке."""
+    """CameraXSession.isRoundDualAvailable(Context): обе камеры сразу — всегда выключено.
+    В этом режиме приложение гасит стабилизацию, поэтому кружок идёт с одной камерой."""
 
     def __init__(self, plugin):
         self.plugin = plugin
 
     def before_hooked_method(self, param):
-        try:
-            if self.plugin.dual_mode() == DUAL_OFF:
-                param.setResult(False)
-                self.plugin.log_once("dual-off", "seamless switching is off (plugin setting)")
-            elif self.plugin.dual_force():
-                param.setResult(True)
-                self.plugin.log_once("dual-on", "seamless switching is forced on (plugin setting)")
-            elif self.plugin.stab_over_dual():
-                param.setResult(False)
-                self.plugin.log_once("dual-stab",
-                                     "stabilization: seamless switching is off for the round camera "
-                                     "(the app disables stabilization in that mode)")
-        except Exception as e:
-            self.plugin.log_once("dual-err", f"seamless switching: {e}")
-
-
-class EncoderFpsHook(MethodHook):
-    """InstantCameraView.resolveEncoderFrameRate(): частота кружка в момент старта записи."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def before_hooked_method(self, param):
-        try:
-            fps = self.plugin.encoder_fps(param.thisObject)
-            if fps:
-                param.setResult(jint(fps))
-        except Exception as e:
-            self.plugin.log_once("encoder", f"recording frame rate: {e}")
-
-
-class PreviewSizesHook(MethodHook):
-    """CameraXSession.sortRoundPreviewSizes(sizes, aspect, sixtyFpsSizes): порядок размеров кадра."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def after_hooked_method(self, param):
-        try:
-            res = self.plugin.preview_sizes(param.args[2], param.getResult())
-            if res is not None:
-                param.setResult(res)
-        except Exception as e:
-            self.plugin.log_once("sizes", f"frame size: {e}")
-
-
-class LensStopsHook(MethodHook):
-    """CameraLensStops.opticalZoomRatios(Context, id, max): по каким зумам ставить кнопки модулей."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def after_hooked_method(self, param):
-        try:
-            cam_id = None
-            max_zoom = None
-            try:
-                cam_id = param.args[1]
-                max_zoom = param.args[2]
-            except Exception:
-                pass
-            res = self.plugin.lens_stops(param.getResult(), cam_id, max_zoom)
-            if res is not None:
-                param.setResult(res)
-        except Exception as e:
-            self.plugin.log_once("stops-err", f"zoom buttons: {e}")
-
-
-class CameraDeviceHook(MethodHook):
-    """CameraDevice.createCaptureRequest(int): готовый билдер запроса камеры.
-
-    Ставим в него стабилизацию сами — как это делает Camera2Session приложения:
-    оптическая включена, электронная выключена. Именно эта комбинация на Vivo X300
-    даёт «как вкопанную» картинку. Хук один на сессию, а не на каждый set."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def after_hooked_method(self, param):
-        try:
-            self.plugin.apply_request_stabilization(param.getResult())
-        except Exception as e:
-            self.plugin.log_once("device-hook", f"capture request: {e}")
-
-
-class RepeatingRequestHook(MethodHook):
-    """CameraCaptureSession.setRepeatingRequest(CaptureRequest, …): запрос, который уходит в камеру.
-
-    createCaptureRequest отдаёт только пустой шаблон, поэтому «zoom: the request asks for 1.00x»
-    из того хука про зум ничего не говорит — CameraX дописывает CONTROL_ZOOM_RATIO уже в собранный
-    запрос. Здесь видно настоящее: какой крат просит приложение и каким физическим модулем
-    отвечает HAL (getActivePhysicalId)."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def before_hooked_method(self, param):
-        try:
-            self.plugin.observe_repeating(param.args[0])
-            self.plugin.arm_lens_probe(param.args[1])
-        except Exception as e:
-            self.plugin.log_once("repeat-hook", f"repeating request: {e}")
-
-
-class LensResultHook(MethodHook):
-    """onCaptureCompleted(session, request, result) у колбэка CameraX — здесь лежит ответ HAL.
-
-    Класс берётся не по имени, а у самого объекта колбэка: CameraX в этой сборке вполне может быть
-    переименован R8. Спросить приложение, каким суб-модулем оно стримит, негде — getActivePhysicalId
-    не публичный, а CameraActiveLens в стоящей на телефоне сборке отсутствует — журнал 3.8 показал
-    это на живом устройстве.
-    Но CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID (API 21) приходит в каждом результате
-    съёмки, так что модуль можно подсмотреть с другой стороны."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def after_hooked_method(self, param):
-        try:
-            # onCaptureCompleted(session, request, result): крат спрашиваем у ЗАПРОСА — только там
-            # CaptureRequest$Key уместен (журнал 3.11). Модуль и кроп — у результата.
-            request = param.args[1] if len(param.args) > 1 else None
-            self.plugin.observe_capture_result(param.args[2], request)
-        except Exception as e:
-            self.plugin.log_once("lens-hook", f"lens: {e}")
-
-
-class SessionZoomHook(MethodHook):
-    """CameraXSession.setZoomRatio(float): то, что приложение говорит CameraX.
-
-    Второй путь на случай, если переключатель линз в этой сборке работает иначе: здесь видно
-    значение, уходящее в камеру, и его тоже можно поднять."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def before_hooked_method(self, param):
-        try:
-            self.plugin.zoom_gate(param, "session")
-        except Exception as e:
-            self.plugin.log_once("session-zoom-hook", f"zoom: {e}")
-
-
-class SweepHook(MethodHook):
-    """PyObject.sweepNative(): раз в 10 с приложение убирает память плагинов и на 0,1–0,2 с
-    останавливает Python. Потоки записи кружка в это время ждут, и кружок теряет кадры."""
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def before_hooked_method(self, param):
-        try:
-            if self.plugin.defer_sweep():
-                param.setResult(None)
-        except Exception as e:
-            self.plugin.log_once("sweep", f"memory cleanup: {e}")
+        param.setResult(False)
+        self.plugin.log_once("dual-off", "seamless switching is off: the app turns stabilization off in that mode")
 
 
 class PreviewSelectorHook(MethodHook):
@@ -909,21 +399,20 @@ class PreviewSelectorHook(MethodHook):
             pass
 
 
-class StabilizationHook(MethodHook):
-    """Preview.Builder.build(): перед сборкой превью дописываем стабилизацию в Camera2Interop.
+class CameraDeviceHook(MethodHook):
+    """CameraDevice.createCaptureRequest(int): готовый билдер запроса камеры.
 
-    CameraX включает стабилизацию только если камера умеет PREVIEW_STABILIZATION, а на Vivo
-    её нет — зато есть обычный EIS (режим ON). Ключи Camera2 применяются ко всей сессии,
-    поэтому стабилизация работает и на фронтальной, и на основной камере."""
+    Ставим в него стабилизацию сами — оптическая включена, электронная выключена, как в
+    Camera2-пути приложения. На Vivo X300 именно эта комбинация даёт ровную картинку."""
 
     def __init__(self, plugin):
         self.plugin = plugin
 
-    def before_hooked_method(self, param):
+    def after_hooked_method(self, param):
         try:
-            self.plugin.inject_stabilization(param.thisObject)
+            self.plugin.apply_request_stabilization(param.getResult())
         except Exception as e:
-            self.plugin.log_once("stab-err", f"stabilization: {e}")
+            self.plugin.log_once("device-hook", f"capture request: {e}")
 
 
 class RoundCamVivoPlugin(BasePlugin):
@@ -933,100 +422,29 @@ class RoundCamVivoPlugin(BasePlugin):
 
     # ---------- включение и выключение ----------
     def clear_state(self):
-        self.ctx = []             # камеры, которые открываются прямо сейчас
-        self.active = None        # последняя открытая камера
-        self.tracked = {}         # камеры под наблюдением
-        self.cam_count = 0        # сколько их было, для номера в журнале
-        self.sweep_since = None
+        self.ctx = []              # камеры, которые открываются прямо сейчас
+        self.active = None         # последняя открытая камера
         self.journal = []
         self.logged_once = set()
-        self.stab_written = False # вывод про стабилизацию уже был в журнале
-        self.stab_fail = False    # камера отказала принимать ключи — больше не пробуем
-        self.stab_sets = 0        # сколько захват-запросов получили ключи за это открытие камеры
-        self.stab_plan = None     # (ключ, упакованное значение) — считаем один раз на открытие
-        self.stab_check_at = 0.0  # когда в горячем пути последний раз спрашивали Java
-
-
-        self.zoom_key = None      # последний показанный запрос зума слайдера
-        self.zoom_session = None  # последний CONTROL_ZOOM_RATIO, ушедший в CameraCaptureSession
-        self.zoom_session_key = None
-        self.zoom_session_logged = 0
-        self.zoom_min = None      # самый маленький и самый большой запрос зума за открытие камеры
-        self.zoom_max = None
-        self.nudge_sets = 0       # сколько запросов подняли до телевика
-        self.tele_pid = None      # суб-модуль, похожий на перископ, и его оптический крат
-        self.tele_ratio = 0.0
-        self.zoom_last_ask = None   # последняя просьба приложения: по ней видно, подняли ли зум
-        self.zoom_printed = 0       # сколько строк про зум действительно показали
-        self.zoom_session_min = None
-        self.zoom_session_max = None
-        self.probe_ref = None       # None — не пытались, False — нельзя, объект — подписка стоит
-        self.key_lens = None
-        self.key_ratio = None
-        self.key_ask = None         # CONTROL_ZOOM_RATIO как CaptureRequest$Key: читать из запроса
-        self.key_crop = None        # SCALER_CROP_REGION: по кропу видно, режет ли HAL кадр сам
-        self.key_names_done = False  # теги результата: первый ответ камеры
-        self.key_names_named = False  # ...и первый ответ, где HAL назвал модуль
-        self.lens_seen = 0          # результатов съёмки прочитано
-        self.lens_named = 0         # из них с названным модулем
-        self.crop_last = None
-        self.crop_logged = 0
-        self.crop_max = 0
-        self.probe_logged = 0
-        self.lens_last = None
-        self.lens_probe_state = None     # None — как настройка, True/False — тап по меню
-        self.probe_blocked = False       # подписка запрещена на этот запуск (пережиток прошлого)
-        self.lift_step = 0               # номер ступени подъёма
-        self.lift_locked = False         # HAL перешёл на модуль: ступень больше не меняем
-        self.lift_maxed = False          # ступени кончились, а модуль не сменился
-        self.lift_stuck = 0              # результатов подряд на чужом модуле
-        self.lift_sent = None            # крат, который плагин в последний раз подставил в запрос
-        self.lift_sent_min = None        # границы тех же значений за открытие камеры
-        self.lift_sent_max = None
-        self.lens_range = {}        # id модуля -> (мин, макс) крата, на котором он стримил
-        self.tele_frames = {}       # id модуля -> кадры записи на крате телевика; сбрасывает round_verdict при закрытии
-        self.phys_keys = None     # ключи запроса, доступные для физических камер
-        self.reach_on = None      # тумблер tele_lift, перечитывается раз в STAB_RECHECK
-        self.reach_front = True   # открыта ли фронталка: по умолчанию «да», то есть не поднимаем
-        self.reach_check_at = 0.0
-        self.reach_off = False    # камера отказала поднимать зум — больше не пробуем
-        self.selector = None      # камера, для которой собирается превью
+        self.stab_written = False  # вывод про стабилизацию уже был в журнале
+        self.stab_fail = False     # камера отказала принимать ключи — больше не пробуем
+        self.stab_sets = 0         # сколько захват-запросов получили ключи за это открытие камеры
+        self.stab_plan = None      # (ключ, упакованное значение) — считаем один раз на открытие
+        self.stab_front = False
+        self.stab_check_at = 0.0   # когда в горячем пути последний раз спрашивали Java
+        self.selector = None       # камера, для которой собирается превью
         self.selector_at = 0.0
-        self.chars_cache = {}     # id камеры → характеристики, чтобы не спрашивать систему каждый раз
+        self.chars_cache = {}      # id камеры → характеристики, чтобы не спрашивать систему каждый раз
 
     def on_plugin_load(self):
         self.clear_state()
-        # readout теперь включён по умолчанию, и вот эта проверка — единственная страховка: если
-        # прошлый запуск не закрыл камеру (падение, kill), сейчас подписку не ставим совсем.
-        # Без неё включённый по умолчанию хук превращается в ловушку, из которой пользователь
-        # сам не выберется — экран настроек он найти не смог.
-        try:
-            mark = float(self.get_setting("probe_live", 0) or 0)
-            if mark and now() - mark < PROBE_CRASH_WINDOW:
-                self.probe_blocked = True
-                self.log_msg("lens: the previous run left an open camera behind, so the "
-                             "capture-result readout is skipped for this run; the app menu item "
-                             "turns it back on")
-            self.set_setting("probe_live", 0)
-        except Exception:
-            pass
         targets = (
             (SESSION, "rebindCamera", 0, RebindHook(self)),
-            (CONFIG, "getExtendedFramesPerSecond", 0,
-             ConfigGetterHook(self, "front_no_60", "60 FPS off", True,
-                              rear_key="rear_no_60", rear_label="30 FPS (stabilization may need it)")),
+            (CONFIG, "getExtendedFramesPerSecond", 0, RearFpsHook(self)),
             (CONFIG, "getCameraStabilization", 0, StabilizationConfigHook(self)),
             (SESSION, "isRoundDualAvailable", 1, DualAvailableHook(self)),
             (SESSION, "buildPreview", 4, PreviewSelectorHook(self)),
-            (PREVIEW_BUILDER, "build", 0, StabilizationHook(self)),
-            (PREVIEW_BUILDER, PREVIEW_STABILIZATION, 1, PreviewStabilizationHook(self)),
-            (ROUND_VIEW, "resolveEncoderFrameRate", 0, EncoderFpsHook(self)),
-            (SESSION, "sortRoundPreviewSizes", 3, PreviewSizesHook(self)),
-            (LENS_STOPS, "opticalZoomRatios", 3, LensStopsHook(self)),
             (CAMERA_DEVICE, "createCaptureRequest", 1, CameraDeviceHook(self)),
-            (CAPTURE_SESSION, "setRepeatingRequest", 3, RepeatingRequestHook(self)),
-            (SESSION, "setZoomRatio", 1, SessionZoomHook(self)),
-            (PYOBJECT, "sweepNative", 0, SweepHook(self)),
         )
         refs, absent = [], []
         for cls, name, nparams, hook in targets:
@@ -1049,141 +467,34 @@ class RoundCamVivoPlugin(BasePlugin):
         self.log_msg(f"=== {datetime.now():%d.%m.%Y} version {__version__}, {app_version()}, hooks "
                      f"{len(targets) - len(absent)} of {len(targets)}"
                      + (f", missing: {', '.join(absent)}" if absent else ""))
-        self.log_msg("settings: stabilization "
-                     + ("forced (CameraX native, EIS as a fallback)" if self.get_setting("force_stab", True)
-                        else "as the app set it")
-                     + ", seamless switching "
-                     + ("always on" if self.dual_force() else
-                        "off" if self.dual_mode() == DUAL_OFF else
-                        "off while stabilization is on" if self.stab_over_dual() else "as in the app")
-                     + ", zoom buttons "
-                     + ("rewritten for Pixel" if self.get_setting("tele_stop", False) else "native")
-                     + (", rear 30 fps" if self.get_setting("rear_no_60", False) else "")
-                     # по этой строке видно, был ли тумблер включён во время съёмки
-                     + ", telephoto lift "
-                     + ("on" if self.get_setting("tele_lift", False) else "off"))
-        self.log_msg("camera type: " + self.camera_type_name()
-                     + " (the plugin works with Camera X only)")
+        self.log_msg("settings: rear camera stabilization on (optical on, electronic off), "
+                     "front camera as in the app, seamless switching off, rear 30 fps "
+                     + ("on" if self.get_setting("rear_no_60", False) else "off"))
         self.log_msg("app stabilization setting: " + self.app_stabilization())
-        if self.get_setting("force_stab", True):
-            self.log_msg("stabilization path: the plugin writes the request keys itself "
-                         "(optical on, electronic off), CameraX kept out of the way")
-        for line in self.camera_report().split(" | "):
-            self.log_msg(line, 480)
         self.add_log_menu_item()
-        self.warn_about_problems(absent)
 
     def add_log_menu_item(self):
-        """Пункт в меню приложения: скопировать журнал и сведения о камерах.
-        Нужен на случай, если экран настроек плагина не открывается."""
+        """Пункт в меню приложения: скопировать журнал. Нужен на случай, если экран настроек не открывается."""
         if MenuItemType is None or MenuItemData is None:
             return
         try:
             self.menu_id = self.add_menu_item(MenuItemData(
                 menu_type=MenuItemType.DRAWER_MENU,
                 text=tr("Round Cam Fix: журнал", "Round Cam Fix: log"),
-                on_click=lambda *_: self.copy_camera_report(),
+                on_click=lambda *_: self.copy_journal(),
                 item_id="round_cam_vivo_log",
             ))
             self.log_msg("menu item added: the log can be copied from the app menu")
         except Exception as e:
             self.menu_id = None
             self.log_msg(f"menu item: {e}")
-        # второй пункт: включить чтение модулей одним тапом. Экран настроек плагина человек с
-        # телефона найти не смог (три журнала подряд шли с выключенным readout), а без этой строки
-        # 4.0 не доказать: другой возможности узнать, перешёл ли HAL на cam 3, на этой сборке нет.
-        try:
-            self.probe_menu_id = self.add_menu_item(MenuItemData(
-                menu_type=MenuItemType.DRAWER_MENU,
-                text=tr("Round Cam Fix: чтение модулей (вкл/выкл)",
-                        "Round Cam Fix: lens readout (on/off)"),
-                on_click=lambda *_: self.toggle_lens_probe(),
-                item_id="round_cam_vivo_probe",
-            ))
-            self.log_msg("menu item added: the lens readout can be turned on from the app menu")
-        except Exception as e:
-            self.probe_menu_id = None
-            self.log_msg(f"probe menu item: {e}")
-
-    def toggle_lens_probe(self):
-        """Один тап по меню: переключить чтение суб-модулей на следующую запись.
-
-        С 3.11 readout включён по умолчанию, поэтому тап должен флипнуть эффективное состояние, а
-        не только переопределение: иначе первое нажатие ничего бы не меняло."""
-        state = self.lens_probe_state
-        if state is None:
-            state = bool(self.get_setting("result_probe", True))
-        self.lens_probe_state = not state     # тап переключает то, что действовало сейчас
-        try:
-            self.set_setting("result_probe", self.lens_probe_state)
-        except Exception:
-            pass        # не страшно: переопределение в памяти работает и без сохранения
-        if self.lens_probe_state:
-            self.probe_ref = None      # подписка поставится на следующем setRepeatingRequest
-            self.probe_blocked = False
-            self.log_msg("lens: the readout is turned on from the menu; the next recording will "
-                         "show which sub-camera streams")
-            try:
-                BulletinHelper.show_success(tr("Чтение модулей включено: снимите кружок на 3× "
-                                               "и скопируйте журнал",
-                                               "Lens readout is on: record a round video at 3x "
-                                               "and copy the log"))
-            except Exception:
-                pass
-        else:
-            if self.probe_ref not in (None, False):
-                try:
-                    self.unhook_method(self.probe_ref)
-                except Exception:
-                    pass
-            self.probe_ref = False
-            self.probe_blocked = False
-            self.log_msg("lens: the readout is turned off from the menu")
-            try:
-                BulletinHelper.show_success(tr("Чтение модулей выключено", "Lens readout is off"))
-            except Exception:
-                pass
-
-    def warn_about_problems(self, absent):
-        """Сообщение на экране, если что-то явно не так: не тот тип камеры, не встали хуки."""
-        problems = []
-        if any(name not in OPTIONAL for name in absent):
-            problems.append(tr("плагин не подходит к этой версии приложения",
-                               "the plugin does not support this app version"))
-        camera_type = self.camera_type_name()
-        if camera_type not in ("CAMERA_X", "unknown"):
-            problems.append(tr(f"в приложении выбран тип камеры {camera_type}, нужен Camera X",
-                               f"the app camera type is {camera_type}, Camera X is required"))
-        if "build" in absent:
-            problems.append(tr("стабилизация недоступна: не найден билдер превью CameraX",
-                               "stabilization is unavailable: no CameraX preview builder"))
-        if not problems:
-            return
-        try:
-            BulletinHelper.show_error(tr("Round Cam Fix (Vivo): ", "Round Cam Fix (Vivo): ")
-                                      + "; ".join(problems))
-        except Exception:
-            pass
 
     def on_plugin_unload(self):
-        try:
-            if getattr(self, "probe_menu_id", None):
-                self.remove_menu_item(self.probe_menu_id)
-                self.probe_menu_id = None
-        except Exception:
-            pass
-        if self.probe_ref not in (None, False):
-            try:
-                self.unhook_method(self.probe_ref)
-            except Exception:
-                pass
-        self.probe_ref = False
         for ref in self.hook_refs:
             try:
                 self.unhook_method(ref)
             except Exception:
                 pass
-        # отложенные опросы не найдут своей камеры и остановятся
         self.hook_refs = ()
         try:
             if getattr(self, "menu_id", None):
@@ -1195,33 +506,8 @@ class RoundCamVivoPlugin(BasePlugin):
         _class_cache.clear()
         _field_cache.clear()
         _static_cache.clear()
-        _interop_state[0] = None
 
     # ---------- настройки ----------
-    def dual_force(self) -> bool:
-        """Бесшовное переключение: True — включаем принудительно, False — как в приложении."""
-        value = self.get_setting("dual_force", None)
-        if value is not None:
-            return bool(value)
-        return self.dual_mode() == DUAL_ON  # настройка из 1.3, если она уже сохранилась
-
-    def stab_over_dual(self) -> bool:
-        """Стабилизация важнее бесшовного переключения.
-
-        Приложение вызывает setPreviewStabilizationEnabled(!isDualMode && ...) — при двух открытых
-        камерах стабилизация выключена всегда. Поэтому при включённой стабилизации бесшовный
-        режим для кружка отключаем, иначе стабилизации не будет никогда."""
-        if not self.get_setting("force_stab", True):
-            return False
-        return bool(self.get_setting("stab_over_dual", True))
-
-    def dual_mode(self) -> int:
-        """0 — как в приложении, 1 — выключено, 2 — всегда включено (совместимость с 1.3)."""
-        try:
-            return int(self.get_setting("dual_mode", DUAL_AS_APP))
-        except Exception:
-            return DUAL_AS_APP
-
     def make_rows(self, builders):
         """Собирает строки настроек по одной: одна неудачная строка не убивает весь экран."""
         rows = []
@@ -1240,86 +526,21 @@ class RoundCamVivoPlugin(BasePlugin):
             self.log_msg("settings screen: ui.settings is not available in this app version")
             return []
         try:
-            rows = self.make_rows((
-                lambda: Header(text=tr("Фронтальная камера", "Front camera")),
-                lambda: Switch(key="front_no_60", default=True,
-                               text=tr("Без 60 FPS", "No 60 FPS"),
-                               subtext=tr("На фронталке 60 FPS обрезает кадр, лицо выглядит ближе. На основной камере 60 FPS остаются.",
-                                          "On the front camera 60 FPS crops the frame, so the face looks closer. The rear camera keeps 60 FPS.")),
-                lambda: Switch(key="front_no_stab", default=False,
-                               text=tr("Без стабилизации", "No stabilization"),
-                               subtext=tr("Только фронталка: если стабилизация обрезает края кадра.",
-                                          "Front camera only: if stabilization crops the frame edges.")),
-                lambda: Header(text=tr("Стабилизация", "Stabilization")),
-                lambda: Switch(key="force_stab", default=True,
-                               text=tr("Принудительная стабилизация", "Force stabilization"),
-                               subtext=tr("Оптика включена, электронная выключена, как в Camera2-пути приложения. На Vivo X300 это рабочая комбинация.",
-                                          "Optics on, electronic off, as in the app's Camera2 path. The working combination on Vivo X300.")),
-                lambda: Switch(key="ois", default=True,
-                               text=tr("Оптическая стабилизация (OIS)", "Optical stabilization (OIS)"),
-                               subtext=tr("Выключите, чтобы сравнить с одной электронной стабилизацией.",
-                                          "Turn off to compare with electronic stabilization alone.")),
-                lambda: Switch(key="front_stab_keys", default=False,
-                               text=tr("Стабилизация фронталки через запрос", "Front camera stabilization via request"),
-                               subtext=tr("По умолчанию фронталку ведёт CameraX. Включите, если кадр на фронталке дрожит.",
-                                          "By default CameraX handles the front camera. Turn on if its frame shakes.")),
-                lambda: Header(text=tr("Основная камера", "Rear camera")),
-                lambda: Switch(key="tele_stop", default=False,
-                               text=tr("Кнопка телевика на 5× (Pixel)", "Telephoto button at 5× (Pixel)"),
-                               subtext=tr("Переписывает зум-стопы под Pixel 11 Pro. На Vivo X300 не нужна.",
-                                          "Rewrites the zoom stops for Pixel 11 Pro. Not needed on Vivo X300.")),
-                lambda: Switch(key="tele_lift", default=False,
-                               text=tr("Телевик в упор", "Telephoto at full reach"),
-                               subtext=tr("Поднимает запрос зума выше 3×. Выключено: по журналам телефон при этом не переходит на перископ, а только режет основной сенсор. Включите для проверки на другой сборке.",
-                                          "Raises the zoom request above 3x. Off: the logs show the phone does not switch to the periscope this way, it only crops the main sensor. Turn on to test another build.")),
-                lambda: Switch(key="round_verdict", default=True,
-                               text=tr("Итог по кружку на 3× плашкой", "Verdict banner for 3x round video"),
-                               subtext=tr("В конце записи на 3× показывает, снят ли кружок перископом или кропом основного модуля. Нужно чтение модулей.",
-                                          "At the end of a 3x recording shows whether it came from the periscope or a crop of the main module. Needs the lens readout.")),
-                lambda: Switch(key="result_probe", default=True,
-                               text=tr("Смотреть, каким модулем отвечает камера", "Watch which module streams"),
-                               subtext=tr("Читает id модуля из результатов съёмки и пишет в журнал карту модулей. Выключите, если кадр начнёт дёргаться.",
-                                          "Reads the module id from capture results and logs a module map. Turn off if the frame starts to shake.")),
+            return self.make_rows((
+                lambda: Header(text=tr("Задняя камера", "Rear camera")),
                 lambda: Switch(key="rear_no_60", default=False,
-                               text=tr("30 FPS на тылу ради стабилизации", "30 fps on the rear for stabilization"),
-                               subtext=tr("Электронная стабилизация многих телефонов работает только до 30 кадров. Включите, если дрожь осталась.",
-                                          "Electronic stabilization on many phones works only up to 30 fps. Turn on if shake remains.")),
-                lambda: Switch(key="stab_over_dual", default=True,
-                               text=tr("Стабилизация важнее бесшовности", "Stabilization over seamless"),
-                               subtext=tr("При двух открытых камерах приложение выключает стабилизацию. Выключите, если важнее мгновенное переключение фронт ↔ тыл.",
-                                          "With both cameras open the app turns stabilization off. Turn off if instant front ↔ rear switching matters more.")),
-                lambda: Switch(key="uw_720p", default=False,
-                               text=tr("Широкий угол 1280×720 в 60 FPS (Pixel)", "Wide angle 1280×720 at 60 FPS (Pixel)"),
-                               subtext=tr("Вместо 1792×1008. Обход для Pixel 11 Pro.",
-                                          "Instead of 1792×1008. A workaround for Pixel 11 Pro.")),
-                lambda: Header(text=tr("Бесшовное переключение", "Seamless switching")),
-                lambda: Switch(key="dual_force", default=False,
-                               text=tr("Всегда держать две камеры", "Always keep both cameras open"),
-                               subtext=tr("Переключение фронт ↔ тыл без паузы. Если телефон не умеет, приложение останется на одной камере.",
-                                          "Front ↔ rear switch without a pause. If the phone can't, the app stays on one camera.")),
-                lambda: Header(text=tr("Запуск и запись", "Launch and recording")),
-                lambda: Switch(key="watchdog", default=True,
-                               text=tr("Перезапуск камеры", "Camera restart"),
-                               subtext=tr("Если не открылась за 2 секунды или сломалась во время записи.",
-                                          "If it doesn't open within 2 seconds or fails during recording.")),
-                lambda: Switch(key="defer_sweep", default=True,
-                               text=tr("Без замираний раз в 10 секунд", "No freezes every 10 seconds"),
-                               subtext=tr("Пока камера открыта, уборка памяти плагинов ждёт не дольше 5 минут.",
-                                          "While the camera is open, plugin memory cleanup waits no longer than 5 minutes.")),
-                lambda: Divider(text=tr("Работает только с Camera X: Настройки → Чаты → Камера → Тип камеры",
-                                        "Works only with Camera X: Preferences → Chats → Camera → Camera Type")),
+                               text=tr("30 FPS на тылу", "30 FPS on the rear"),
+                               subtext=tr("Электронная стабилизация многих телефонов работает только до 30 кадров. "
+                                          "Включите, если дрожание остаётся.",
+                                          "Electronic stabilization on many phones works only up to 30 fps. "
+                                          "Turn on if shake remains.")),
                 lambda: Text(text=tr("Скопировать журнал", "Copy log"), icon="msg_copy",
                              on_click=lambda *_: self.copy_journal()),
-                lambda: Text(text=tr("Скопировать сведения о камерах", "Copy camera report"), icon="msg_info",
-                             on_click=lambda *_: self.copy_camera_report()),
             ))
-            hidden = {key for name, key in OPTIONAL.items() if key and name in self.absent}
-            return [x for x in rows if getattr(x, "key", None) not in hidden]
         except Exception as e:
             self.log_msg(f"settings screen: {e}")
             return []
 
-    # ---------- сведения о камерах (для журнала и для правки телевика) ----------
     def app_stabilization(self) -> str:
         """Что стоит в настройках приложения («Стабилизация» в разделе камеры)."""
         try:
@@ -1333,286 +554,6 @@ class RoundCamVivoPlugin(BasePlugin):
             return getattr(jclass(CONFIG), method_name)()
         except Exception:
             return static_call(CONFIG, method_name)
-
-    def camera_type_name(self) -> str:
-        """Какой тип камеры выбран в приложении: CAMERA_X, CAMERA_2 и т. д."""
-        try:
-            return str(self.config_call("getCameraType").name())
-        except Exception:
-            return "unknown"
-
-    def camera_report(self) -> str:
-        """Строки о каждой камере телефона: линза, объективы, зум, стабилизация, физические id.
-
-        По этим данным считается место кнопки телевика: фокусные расстояния модулей и
-        диапазон зума (CONTROL_ZOOM_RATIO_RANGE)."""
-        lines = []
-        try:
-            manager = app_context().getSystemService("camera")
-            ids = java_items(manager.getCameraIdList())
-            lines.append("camera ids: " + ", ".join(str(i) for i in ids) + f" ({len(ids)} total)")
-            with_phys, tele = [], []
-            for cam_id in ids:
-                try:
-                    main_line, sub_lines = self.camera_line(manager, cam_id, tele)
-                    lines.append(main_line)
-                    lines.extend(sub_lines)
-                    pids, _note = self.camera_shape(manager.getCameraCharacteristics(cam_id))
-                    if pids:
-                        with_phys.append(f"{cam_id}→{'/'.join(pids)}")
-                except Exception as e:
-                    lines.append(f"camera {cam_id}: {e}")
-            if not with_phys:
-                lines.append("zoom verdict: no sub-cameras are exposed to third-party apps, so 3× and "
-                             "up is a digital crop; the periscope cannot be switched on from a plugin")
-            else:
-                best = max(tele, key=lambda t: t[1]) if tele else None
-                if best:
-                    self.tele_pid, self.tele_ratio = best[0], best[1]
-                lines.append("zoom verdict: sub-cameras are visible (" + ", ".join(with_phys)
-                             + ")"
-                             + (f"; telephoto candidate: cam {best[0]} (optical {best[1]:.2f}×, ois "
-                                f"{best[2]}) — the zoom request has to clear that number for the "
-                                "HAL to use it"
-                                if best else "; no module with a narrower field of view was found — "
-                                             "the telephoto is either absent or hidden"))
-                if best is not None:
-                    lines.append("module readout: this app build exposes no lens cache to ask "
-                                 "(the public CameraCharacteristics has no getActivePhysicalId, and "
-                                 "CameraActiveLens is not loadable here); the id does come through in "
-                                 "the capture results — the plugin reads them itself since 3.11 "
-                                 "(since 3.12 with the keys separated: the ratio comes from the "
-                                 "request, the module id from the result, and one refused key no "
-                                 "longer silences the other)"
-                                 + (f"; phys_keys={self.phys_keys} means the HAL advertises no "
-                                    "per-physical request keys" if self.phys_keys == 0 else ""))
-                lines.append("telephoto: 3x is a digital crop of the main module here; the periscope "
-                             "cannot be selected from this app (see CHANGELOG 3.19)")
-        except Exception as e:
-            lines.append(f"cameras: {e}")
-        return " | ".join(lines) if lines else "cameras: not available"
-
-    @staticmethod
-    def sensor_diag(chars) -> float:
-        """Диагональ сенсора в мм по SENSOR_INFO_PHYSICAL_SIZE — нужна для эквивалента и угла."""
-        try:
-            size = chars.get(static_field(CAMERA_CHARS, "SENSOR_INFO_PHYSICAL_SIZE"))
-            return (float(size.getWidth()) ** 2 + float(size.getHeight()) ** 2) ** 0.5
-        except Exception:
-            return 0.0
-
-    @staticmethod
-    def half_fov_tan(focal, diag) -> float:
-        """tan(половины угла обзора). Отношение этих величин двух камер и есть «оптический крат» —
-        так же считает CameraLensStops приложения (halfFieldOfViewTangent)."""
-        try:
-            if focal <= 0 or diag <= 0:
-                return 0.0
-            return diag / (2.0 * float(focal))
-        except Exception:
-            return 0.0
-
-    def physical_chars(self, manager, chars, pid):
-        """Характеристики суб-модуля и путь, которым достали.
-
-        Метода CameraCharacteristics.getPhysicalCameraCharacteristics в API приложения нет
-        (журнал 3.4: «'CameraCharacteristics' object has no attribute …»). Физический id
-        отдаёт CameraManager.getCameraCharacteristics: документация CameraManager прямо
-        говорит, что cameraId может быть «a physical camera ID that can only be used as part
-        of a logical multi-camera». Третья попытка — PHYSICAL_CAMERA_SENSOR_INFO (Android 14+)."""
-        try:
-            return manager.getCameraCharacteristics(str(pid)), "manager"
-        except Exception:
-            pass
-        try:
-            return chars.getPhysicalCameraCharacteristics(pid), "chars"
-        except Exception:
-            pass
-        return None, ""
-
-    @staticmethod
-    def sensor_info(chars, pid):
-        """PhysicalCameraSettings суб-модуля из ANDROID_PHYSICAL_CAMERA_SENSOR_INFO (API 34)."""
-        try:
-            info = chars.get(static_field(CAMERA_CHARS, "PHYSICAL_CAMERA_SENSOR_INFO"))
-            return None if info is None else info.get(str(pid))
-        except Exception:
-            return None
-
-    @staticmethod
-    def focal_of(chars) -> float:
-        try:
-            vals = [float(v) for v in java_items(
-                chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_FOCAL_LENGTHS")))]
-            return min(vals) if vals else 0.0
-        except Exception:
-            return 0.0
-
-    def physical_details(self, manager, chars, pids, sink=None):
-        """Отчёт по суб-модулям логической камеры + список теле-кандидатов в sink.
-
-        Телевик узнаётся по отношению углов обзора (ratio > 1.6) и по физической фокусной:
-        у перископа X300 (70 мм эквивалента, сенсор 1/1.95″) она ≈14–15 мм против 6,25 мм
-        у основного модуля. Заодно печатаем потоки модуля: если нужный приложению размер
-        (1792×1008) там есть, CameraX физически может снимать этим модулем."""
-        base_focal, base_diag = self.focal_of(chars), self.sensor_diag(chars)
-        out = []
-        for pid in pids[:4]:
-            pc, route = self.physical_chars(manager, chars, pid)
-            focal, diag, ois, extra = 0.0, 0.0, "-", ""
-            if pc is not None:
-                focal, diag = self.focal_of(pc), self.sensor_diag(pc)
-                ois = "on" if OPTICAL_ON in int_list(
-                    pc.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION"))) else "-"
-                extra = ", " + self.stream_note(pc)
-            else:
-                info = self.sensor_info(chars, pid)
-                if info is not None:
-                    route = "sensor_info"
-                    try:
-                        focal = float(info.getFocalLength())
-                    except Exception:
-                        focal = 0.0
-                    try:
-                        arr = info.getPixelArray()
-                        diag = (float(arr.getWidth()) ** 2 + float(arr.getHeight()) ** 2) ** 0.5
-                    except Exception:
-                        diag = 0.0
-            if not route:
-                out.append(f"cam {pid}: no characteristics")
-                continue
-            bits = [f"via={route}"]
-            if focal:
-                bits.append(f"focal={focal:g}mm")
-            if focal and diag:
-                bits.append(f"equiv≈{round(focal * 43.27 / diag):d}mm")
-                ratio = 0.0
-                if base_focal and base_diag:
-                    base_tan = self.half_fov_tan(base_focal, base_diag)
-                    ratio = base_tan / self.half_fov_tan(focal, diag) if base_tan else 0.0
-                if ratio:
-                    bits.append(f"ratio={ratio:.2f}x")
-                    if ratio > 1.6 and sink is not None:
-                        sink.append((str(pid), ratio, ois))
-            bits.append("ois=" + ois)
-            out.append(f"cam {pid}: " + ", ".join(bits) + extra)
-        return "; ".join(out)
-
-    @staticmethod
-    def stream_note(chars) -> str:
-        """Потоки превью этой камеры: сколько размеров, самые большие и какая частота на самом
-        крупном. Приложение для кружка берёт ~1792×1008, поэтому по max=…@…fps видно, есть ли
-        запас разрешения — единственный оставшийся запас резкости на цифровом 3×."""
-        try:
-            stc = jclass("android.graphics.SurfaceTexture")
-            cfg = chars.get(static_field(CAMERA_CHARS, "SCALER_STREAM_CONFIGURATION_MAP"))
-            sizes = java_items(cfg.getOutputSizes(stc))
-            pairs = []
-            for size in sizes:
-                try:
-                    pairs.append((jnum(size.getWidth()), jnum(size.getHeight())))
-                except Exception:
-                    continue
-            if not pairs:
-                return "streams=0"
-            uniq = sorted(set(pairs), key=lambda wh: wh[0] * wh[1], reverse=True)
-            fps = "?"
-            try:
-                big = [sz for sz in sizes
-                       if (jnum(sz.getWidth()), jnum(sz.getHeight())) == uniq[0]][0]
-                dur = jnum(cfg.getOutputMinFrameDuration(stc, big))
-                fps = f"{round(1e9 / dur)}" if dur > 0 else "inf"
-            except Exception:
-                pass
-            return (f"streams={len(pairs)}, max={uniq[0][0]}x{uniq[0][1]}@{fps}fps, "
-                    "sizes=" + ", ".join(f"{w}x{h}" for w, h in uniq[:3]))
-        except Exception as e:
-            return f"streams=? ({one_line(e, 50)})"
-
-
-
-    def camera_line(self, manager, cam_id, sink=None):
-        chars = manager.getCameraCharacteristics(cam_id)
-        pids, phys_err = self.camera_shape(chars)
-        physical = list(pids)
-        parts = []
-        facing = jnum(chars.get(static_field(CAMERA_CHARS, "LENS_FACING")))
-        parts.append("front" if facing == LENS_FACING_FRONT else "back")
-        focals = [float(v) for v in java_items(
-            chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_FOCAL_LENGTHS")))]
-        if focals:
-            parts.append("focal=" + "/".join(f"{v:g}" for v in focals) + "mm")
-        apertures = [float(v) for v in java_items(
-            chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_APERTURES")))]
-        if apertures:
-            parts.append("aperture=f/" + "/".join(f"{v:g}" for v in apertures))
-        try:
-            ratio = chars.get(static_field(CAMERA_CHARS, "CONTROL_ZOOM_RATIO_RANGE"))
-            parts.append(f"zoom={float(ratio.getLower()):.2f}-{float(ratio.getUpper()):.1f}x")
-        except Exception:
-            pass
-        try:
-            digital = chars.get(static_field(CAMERA_CHARS, "SCALER_AVAILABLE_MAX_DIGITAL_ZOOM"))
-            parts.append(f"max_digital={float(digital):.0f}x")
-        except Exception:
-            pass
-        modes = int_list(chars.get(static_field(CAMERA_CHARS, "CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES")))
-        parts.append("video_stab=" + ("on" if STAB_ON in modes else "-")
-                     + ("/preview" if STAB_PREVIEW in modes else ""))
-        ois = int_list(chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
-        parts.append("ois=" + ("on" if OPTICAL_ON in ois else "-"))
-        parts.append("physical=" + (",".join(physical) if physical else
-                                     ("none (" + phys_err + ")" if phys_err else "none")))
-        if pids:
-            try:  # можно ли вообще слать запросы конкретному суб-модулю
-                keys = java_items(chars.getAvailablePhysicalCameraRequestKeys())
-                self.phys_keys = len(keys)
-                parts.append(f"phys_keys={len(keys)}")
-            except Exception:
-                pass
-        caps = int_list(chars.get(static_field(CAMERA_CHARS, "REQUEST_AVAILABLE_CAPABILITIES")))
-        known = cap_values()
-        parts.append("caps=" + cap_names(caps))
-        # без LOGICAL_MULTI_CAMERA перископ в этой камере открыться не может в принципе
-        logical, concurrent = known.get("LOGICAL_MULTI_CAMERA"), known.get("CONCURRENT_CAMERA")
-        parts.append("logical=" + ("yes" if logical is not None and logical in caps else
-                                   ("?" if logical is None else "-")))
-        parts.append("concurrent=" + ("yes" if concurrent is not None and concurrent in caps else
-                                      ("?" if concurrent is None else "-")))
-        parts.append(self.stream_note(chars))
-        parts.append("stab_key=" + ("yes" if self.stab_key_available(chars) else "no"))
-        return f"camera {cam_id}: " + ", ".join(parts), self.physical_lines(manager, chars, pids, sink)
-
-    def physical_lines(self, manager, chars, pids, sink=None):
-        """По строке на суб-модуль: вместе они не влезают в лимит журнала (cam 3 и cam 4 в 3.5
-        просто обрезались многоточием)."""
-        out = []
-        for pid in list(pids)[:4]:
-            text = self.physical_details(manager, chars, [pid], sink)
-            if text:
-                out.append(text)
-        return out
-
-    def stab_key_available(self, chars) -> bool:
-        try:
-            keys = chars.getAvailableCaptureRequestKeys()
-            return keys is not None and keys.contains(static_field(CAPTURE_REQUEST, "CONTROL_VIDEO_STABILIZATION_MODE"))
-        except Exception:
-            return False
-
-    def copy_camera_report(self):
-        """Копирует сведения о камерах: линза, объективы, зум, стабилизация."""
-        try:
-            phone = (f"{static_field('android.os.Build', 'MODEL')}, "
-                     f"Android {static_field('android.os.Build$VERSION', 'RELEASE')}")
-        except Exception:
-            phone = "unknown phone"
-        report = (f"{__id__} {__version__}, {phone}, {app_version()}\n"
-                  + f"camera type: {self.camera_type_name()}\n"
-                  + self.camera_report() + "\n\n"
-                  + "\n".join(self.journal))
-        copy_to_clipboard(report)
-        BulletinHelper.show_success(tr("Сведения о камерах скопированы", "Camera report copied"))
 
     # ---------- журнал ----------
     def log_msg(self, msg, limit=280):
@@ -1640,14 +581,14 @@ class RoundCamVivoPlugin(BasePlugin):
                           + "\n".join(self.journal))
         BulletinHelper.show_success(tr("Журнал скопирован", "Log copied"))
 
-    # ---------- стабилизация ----------
+    # ---------- камера ----------
     def session(self):
         if self.ctx:
             return self.ctx[-1]["s"]
         return self.active
 
     def remember_selector(self, selector):
-        """Какая камера сейчас собирает превью (нужно, чтобы узнать её характеристики для стабилизации)."""
+        """Какая камера сейчас собирает превью (нужно, чтобы узнать её характеристики)."""
         self.selector = selector
         self.selector_at = now()
 
@@ -1694,107 +635,22 @@ class RoundCamVivoPlugin(BasePlugin):
                     continue
                 if first is None:
                     first = chars
-                if self.stab_mode(chars) is not None:
+                if self.request_stab_plan(chars)[0] is not None:
                     return chars
             return first
         except Exception as e:
             self.log_once("chars", f"camera features: {e}")
             return None
 
-    def facing_name(self, chars=None, session=None) -> str:
-        """Фронталка это или тыл: сначала по состоянию сессии, потом по характеристикам камеры."""
-        try:
-            if session is not None:
-                return "front" if is_front(session) else "rear"
-        except Exception:
-            pass
-        try:
-            if chars is not None:
-                facing = jnum(chars.get(static_field(CAMERA_CHARS, "LENS_FACING")))
-                return "front" if facing == LENS_FACING_FRONT else "rear"
-        except Exception:
-            pass
-        return "camera"
-
-    def stabilization_blocked_by_dual(self, session) -> bool:
-        """В бесшовном режиме приложение само гасит стабилизацию (setPreviewStabilizationEnabled(false)).
-
-        Включать её там насильно рискованно: concurrent-сессия из двух камер может не принять
-        стабилизацию, и тогда развалится само бесшовное переключение. Поэтому не трогаем,
-        а пишем подсказку в журнал."""
-        if session is not None and is_dual(session):
-            self.log_once("stab-dual", "stabilization: seamless mode has it off, the app disables it there")
-            return True
-        return False
-
-    def watch_preview_stabilization(self, param):
-        """Preview.Builder.setPreviewStabilizationEnabled(...): только смотрим, что попросило приложение.
-
-        Само значение не подменяем. Если форсировать true в обход приложения, ломается его же
-        цепочка откатов в bindSingleUseCases(): она пробует открыть камеру без стабилизации,
-        и с нашим форсом все попытки провалились бы — камера не открылась бы вообще."""
-        try:
-            value = jbool(param.args[0])
-        except Exception:
-            return
-        session = self.session()
-        faces = self.facing_name(None, session)
-        if value:
-            self.log_once(f"stab-app-on-{faces}", f"stabilization: the app asked for it on the {faces} camera")
-            if self.ctx:
-                self.ctx[-1]["applied"].add("stabilization by the app")
-        else:
-            self.log_once(f"stab-app-off-{faces}",
-                          f"stabilization: CameraX left it out on the {faces} camera, "
-                          "the plugin writes the request keys instead")
-
-    def stab_mode(self, chars):
-        """(значение, имя) режима стабилизации для этой камеры или None, если она её не умеет."""
-        try:
-            key = static_field(CAPTURE_REQUEST, "CONTROL_VIDEO_STABILIZATION_MODE")
-            keys = chars.getAvailableCaptureRequestKeys()
-            if keys is None or not keys.contains(key):
-                return None
-            modes = int_list(chars.get(static_field(CAMERA_CHARS, "CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES")))
-            if sdk_int() >= SDK_TIRAMISU and STAB_PREVIEW in modes:
-                return STAB_PREVIEW, "PREVIEW_STABILIZATION"
-            if STAB_ON in modes:
-                return STAB_ON, "ON"
-        except Exception as e:
-            self.log_once("stab-mode", f"stabilization mode: {e}")
-        return None
-
-    def apply_optical(self, chars, extender) -> bool:
-        if not self.ois_available(chars):
-            return False
-        try:
-            key = static_field(CAPTURE_REQUEST, "LENS_OPTICAL_STABILIZATION_MODE")
-            return set_request_option(extender, key, OPTICAL_ON)
-        except Exception:
-            return False
-
-    def ois_available(self, chars) -> bool:
-        """Умеет ли камера оптическую стабилизацию (у Vivo X300 тыл умеет)."""
-        if not self.get_setting("ois", True):
-            return False
-        try:
-            key = static_field(CAPTURE_REQUEST, "LENS_OPTICAL_STABILIZATION_MODE")
-            keys = chars.getAvailableCaptureRequestKeys()
-            if keys is None or not keys.contains(key):
-                return False
-            available = int_list(chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
-            return OPTICAL_ON in available
-        except Exception:
-            return False
-
+    # ---------- стабилизация на задней камере ----------
     def request_stab_plan(self, chars):
         """Что писать в запрос камеры: (список (ключ, значение, подпись), текст для журнала)."""
         stab_key = static_field(CAPTURE_REQUEST, "CONTROL_VIDEO_STABILIZATION_MODE")
         ois_key = static_field(CAPTURE_REQUEST, "LENS_OPTICAL_STABILIZATION_MODE")
         modes = int_list(chars.get(static_field(CAMERA_CHARS, "CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES")))
         optical = int_list(chars.get(static_field(CAMERA_CHARS, "LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION")))
-        if OPTICAL_ON in optical and self.get_setting("ois", True):
-            # как Camera2Session: оптика работает, электронная гасится — они мешают друг другу
+        if OPTICAL_ON in optical:
+            # как Camera2Session приложения: оптика работает, электронная гасится — они мешают друг другу
             return ([(ois_key, OPTICAL_ON, "optical stabilization on"),
                      (stab_key, STAB_OFF, "electronic stabilization off")],
                     "optical stabilization on, electronic off (same as the app's Camera2 path)")
@@ -1802,634 +658,11 @@ class RoundCamVivoPlugin(BasePlugin):
             return ([(stab_key, STAB_ON, "EIS on")], "electronic stabilization on")
         return None, None
 
-    def maybe_refresh_reach(self):
-        """Раз в STAB_RECHECK: тумблер tele_lift и какая камера открыта.
-
-        Фронталку не трогаем принципиально: телевика там нет, а поднятый зум приблизил бы лицо.
-        Если камеру опознать не удалось, считаем её фронтальной — хуже не станет никому."""
-        if now() - self.reach_check_at <= STAB_RECHECK:
-            return
-        self.reach_check_at = now()
-        self.refresh_reach()
-        try:
-            session = self.session()
-            self.reach_front = session is None or is_front(session)
-        except Exception:
-            self.reach_front = True
-
-    def refresh_reach(self):
-        """Тумблер tele_lift перечитывается раз в STAB_RECHECK и отмечается в журнале при смене:
-        по этой строке видно, что настройка действительно сохранилась и заработала.
-
-        С 3.9 он включён по умолчанию (ключ tele_lift, а не tele_reach: сохранённое значение
-        старого тумблера не должно было второй раз похоронить проверку 4.0). Выключенный подъём —
-        это родное поведение приложения, включённый — попытка перешагнуть точку переключения HAL."""
-        try:
-            on = bool(self.get_setting("tele_lift", False))
-        except Exception:
-            on = False
-        if on == self.reach_on:
-            return
-        self.reach_on = on
-        if not on:
-            if self.tele_ratio and self.tele_pid:
-                self.log_msg("telephoto: the lift is off by default since 3.13 — on this build the "
-                             f"periscope (module {self.tele_pid}) never streamed in the 3.12 "
-                             "journal: module 2 answered every ratio the camera was told, up to "
-                             "10.00x, so lifting the request only crops the same sensor harder and "
-                             "quietly changes the framing of the 3x button")
-            return
-        if self.tele_ratio:
-            target, ceiling = self.lift_target(), self.tele_ratio * 1.05
-            self.log_msg("telephoto: the lift switch is on — on the rear camera any request from "
-                         f"{self.tele_ratio * TELE_BAND:.2f}x to {min(target, ceiling):.2f}x goes "
-                         f"out as {target:.2f}x, and a deliberate pinch above "
-                         f"{ceiling:.2f}x is left alone (module {self.tele_pid} "
-                         "matches at " + f"{self.tele_ratio:.2f}x); the 0.7 / 1 / 3 buttons and "
-                         "the front camera are untouched")
-        else:
-            self.log_msg("telephoto: the switch is on, but the camera report found no "
-                         "telephoto module — there is nothing to lift the zoom to")
-
-    def round_camera_open(self) -> bool:
-        """Открыт ли кружок прямо сейчас: по нему решаем, следить ли за чужими сессиями."""
-        if self.ctx:
-            return True
-        s = self.active
-        return s is not None and not is_closed(s)
-
-    def observe_repeating(self, request):
-        """Что запрос камеры просит по зуму и каким модулем HAL на это отвечает.
-
-        Это данные для 4.0: если на кнопке 3× здесь ratio ≈3.0, а модуль остаётся основным,
-        HAL не переключается сам — значит зум надо доводить до его порога. Если модуль меняется
-        на телевик, а кадр всё равно мыльный, причина в размере потока, а не в выборе линзы."""
-        if request is None or not self.round_camera_open():
-            return
-        ratio = None
-        try:
-            raw = request.get(static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO"))
-            ratio = float(raw) if raw is not None else None
-        except Exception as e:
-            self.log_once("zoom-ratio", f"zoom: CONTROL_ZOOM_RATIO is not readable ({one_line(e, 60)})")
-        if ratio is None:
-            self.log_once("zoom-none", "zoom: the app leaves CONTROL_ZOOM_RATIO unset in the request "
-                                       "that goes to the session (the zoom is applied somewhere else)")
-            return
-        self.zoom_session = ratio
-        key = round(ratio, 1)
-        if key == self.zoom_session_key:
-            return                      # здесь мы на каждый кадр, так что до рефлексии не доходит
-        self.zoom_session_key = key
-        self.zoom_session_min = ratio if self.zoom_session_min is None else min(self.zoom_session_min, ratio)
-        self.zoom_session_max = ratio if self.zoom_session_max is None else max(self.zoom_session_max, ratio)
-        if self.zoom_session_logged >= ZOOM_LOG_MAX:
-            return
-        asked = self.zoom_last_ask
-        # сравниваем с тем кратом, который реально подставляли, а не со текущей ступенью: за время
-        # между запросом и сессией лестница могла уйти вверх
-        target = self.lift_sent if self.lift_sent else self.lift_target()
-        if asked is not None and abs(ratio - asked) <= 0.02:
-            return          # ушло ровно то, что просило приложение: вторая строка была бы повтором
-        self.zoom_session_logged += 1
-        if abs(ratio - target) <= 0.02 and target > 0:
-            # единственной причиной расхождения может быть наш подъём: значение равно нашей цели
-            self.log_msg(f"zoom: the camera is told {ratio:.2f}x"
-                         + (f", although the app asked {asked:.2f}x: the plugin lifted it"
-                            if asked is not None else " (lifted by the plugin)"))
-            return
-        if asked is None:
-            self.log_once("zoom-noask", f"zoom: the camera is told {ratio:.2f}x, and this build "
-                                        "never reported a zoom request of its own")
-            return
-        # 3.9 приписывала плагину любое расхождение и потому врала: «told 2.36x, although the app
-        # asked 2.45x» — такого значения подъём не выдавал. Это задержка анимации зума.
-        if abs(ratio - asked) < 0.35:
-            return
-        self.log_msg(f"zoom: the camera is told {ratio:.2f}x, the app last asked {asked:.2f}x "
-                     "(the request follows the zoom animation, this is not the plugin)")
-
-    def zoom_gate(self, param, where):
-        """Измерить зум и, если нужно, поднять его. args[0] — primitive float.
-
-        Замена аргумента примитивного типа не требует упаковки в объект, поэтому путь
-        безопаснее, чем запись в CaptureRequest. Обратная связь — в observe_repeating: там
-        видно, какое значение действительно ушло в CameraCaptureSession."""
-        try:
-            value = float(param.args[0])
-        except Exception:
-            return
-        self.observe_zoom(value, where)
-        lifted = self.lifted_zoom(value)
-        if lifted is not None:
-            param.args[0] = jfloat(lifted)
-
-    def observe_zoom(self, value, where):
-        """Одна строка журнала на новое значение зума: по ней видно и рампу, и плато кнопки 3×."""
-        if value != value:                      # NaN — слайдер ещё ничего не выбрал
-            return
-        self.zoom_min = value if self.zoom_min is None else min(self.zoom_min, value)
-        self.zoom_max = value if self.zoom_max is None else max(self.zoom_max, value)
-        key = round(value, 1)                   # 0.1: рампа идёт сотыми и съела бы весь лимит
-        if key == self.zoom_key:
-            return
-        self.zoom_last_ask = value
-        self.zoom_key = key
-        self.zoom_logged += 1
-        if self.zoom_logged <= ZOOM_LOG_MAX:
-            self.zoom_printed += 1
-            self.log_msg(f"zoom: the app asks for {value:.2f}x ({where})")
-
-
-
-    def lift_target(self):
-        """Крат, который плагин подставляет вместо запроса приложения, или 0.0."""
-        if not self.tele_ratio:
-            return 0.0
-        return self.tele_ratio * LIFT_LADDER[min(self.lift_step, len(LIFT_LADDER) - 1)]
-
-    def lift_step_up(self, module):
-        """Подняться на ступень: HAL ответил чужим модулем на нашей кратности.
-
-        Считаем не запросы, а результаты съёмки: lift_stuck растёт, пока камера отвечает не cam 3.
-        Потерпели LIFT_PATIENCE кадров — значит эта ступень порога не взяла, идём выше. Когда
-        ступени кончаются, пишем прямым текстом: крат не выбирает модуль, 3× остаётся цифровым кропом."""
-        if self.lift_locked or self.lift_maxed:
-            return
-        self.lift_stuck += 1
-        if self.lift_stuck < LIFT_PATIENCE:
-            return
-        self.lift_stuck = 0
-        if self.lift_step + 1 >= len(LIFT_LADDER):
-            self.lift_maxed = True
-            self.log_msg(f"telephoto: even at {self.lift_target():.2f}x the HAL answers module "
-                         f"{module} — the requested ratio is not what picks the lens here, so 3× "
-                         "stays a digital crop of the main module")
-            return
-        previous = self.tele_ratio * LIFT_LADDER[self.lift_step]
-        self.lift_step += 1
-        self.log_msg(f"telephoto: at {previous:.2f}x the HAL stayed on module {module} for "
-                     f"{LIFT_PATIENCE} frames, the plugin tries {self.lift_target():.2f}x")
-
-    def lifted_zoom(self, value):
-        """На сколько поднять зум, чтобы HAL перешёл на перископ, или None, если не надо.
-
-        Журнал 3.6: по кнопке 3× приложение отправляет 2.96x, а перископ (cam 3) совпадает
-        с основным модулем по углу обзора на 2.97x. Чуть ниже точки переключения HAL остаётся
-        на основном сенсоре и кропает его — отсюда «мыльный зум». Журналы 3.9 и 3.10 показали,
-        что подъёма до 3,33x мало: запрос уходит, модуль не меняется. Поэтому цель больше не
-        константа, а ступень из LIFT_LADDER, которую плагин поднимает сам по результатам съёмки.
-        Фронталку не трогаем: телевика там нет, а поднятый зум только приблизил бы лицо."""
-        if self.reach_off or not self.tele_ratio or value != value:
-            return None
-        self.maybe_refresh_reach()
-        if not self.reach_on or self.reach_front:
-            return None
-        target = self.lift_target()
-        # Поднимаем только те запросы, которые целились в кнопку 3× (2,73…3,12×). Верх коридора —
-        # не сама ступень: иначе на ступени 5.94x плагин утаскивал бы и осознанный щипок в 4x, то
-        # есть менял бы кадр, который пользователь выбрал сам. Ступень влияет на то, СКОЛЬКО уходит
-        # в сессию, а не на то, КОГДА плагин вмешивается.
-        ceiling = min(target, self.tele_ratio * 1.05)
-        if target <= 0 or value < self.tele_ratio * TELE_BAND or value >= ceiling:
-            return None
-        self.nudge_sets += 1
-        # запоминаем, что именно уходило: ступень меняется прямо во время записи, и итоговая строка
-        # обязана показывать весь путь, а не только текущее значение
-        self.lift_sent = target
-        self.lift_sent_min = target if self.lift_sent_min is None else min(self.lift_sent_min, target)
-        self.lift_sent_max = target if self.lift_sent_max is None else max(self.lift_sent_max, target)
-        if self.nudge_sets == 1:
-            self.log_msg(f"telephoto: the zoom is lifted to {target:.2f}x instead of {value:.2f}x "
-                         f"(module {self.tele_pid} matches at {self.tele_ratio:.2f}x, so the request "
-                         "has to clear that point before the HAL switches to it)")
-        return target
-
-    def arm_lens_probe(self, callback):
-        """Подписаться на результаты камеры, чтобы увидеть, каким суб-модулем она стримит.
-
-        Вызывается из хука setRepeatingRequest, где вторым аргументом лежит колбэк камеры: имя класса брать
-        нельзя (R8), поэтому метод ищем у самого объекта.
-
-        С 3.11 readout включён по умолчанию: четыре журнала подряд пришли без единой строки
-        `lens:`, потому что экран настроек плагина на телефоне так и не нашли, а без этих строк
-        вопрос 4.0 не закрыть совсем. Риск ровно тот, что угробил 3.7 (лишняя подписка на класс,
-        который нашли в рантайме), поэтому подстраховка не в тумблере, а в метке probe_live: если
-        прошлый запуск оставил камеру открытой, в этом запуске подписка не ставится ни при каких
-        настройках; один тап по пункту меню возвращает её. Хук работает только пока открыт кружок,
-        читает из результата два значения и ничего не меняет. Карта «крат -> модуль» заодно решает,
-        наш это подъём в сессии или крат приложения. Подписка ставится один раз, снимается при
-        выгрузке плагина, а при любой неудаче probe_ref становится False и попытка не повторяется."""
-        if callback is None or self.probe_ref is not None:
-            return
-        if self.probe_blocked:
-            return
-        state = self.lens_probe_state
-        if state is None:
-            state = self.get_setting("result_probe", True)
-        if not state:
-            return
-        method = None
-        try:
-            method = self.find_capture_callback(callback.getClass())
-        except Exception as e:
-            self.log_once("probe-class", f"lens: the capture callback is not readable ({one_line(e, 60)})")
-        if method is None:
-            self.probe_ref = False
-            self.log_once("probe-none", "lens: this build exposes no onCaptureCompleted(session, "
-                                        "request, result) on the camera callback - the readout is off")
-            return
-        # Каждый ключ достаём и проверяем по отдельности. В 3.11 одна строка на два ключа убила всю
-        # подписку: CaptureRequest$Key ушёл в CaptureResult.get, и вместе с кратом пропал id модуля.
-        self.key_lens = result_key("LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID",
-                                   META_ACTIVE_ID, "java.lang.String")
-        self.key_ratio = result_key("CONTROL_ZOOM_RATIO", META_ZOOM_RATIO, "java.lang.Float")
-        self.key_crop = result_key("SCALER_CROP_REGION", META_CROP, "android.graphics.Rect")
-        try:
-            self.key_ask = static_field(CAPTURE_REQUEST, "CONTROL_ZOOM_RATIO")
-        except Exception:
-            self.key_ask = None
-        if self.key_lens is None:
-            self.probe_ref = False
-            self.log_msg("lens: this build gives no CaptureResult key for the sub-camera id - the "
-                         "readout is off; the plugin cannot tell which module streams")
-            return
-        ref = None
-        try:
-            ref = self.hook_method(method, LensResultHook(self))
-        except Exception as e:
-            self.log_once("probe-error", f"lens: the probe hook failed ({one_line(e, 90)})")
-        if ref is None:
-            self.probe_ref = False
-            self.log_once("probe-refused", "lens: the hook on the camera callback was refused - "
-                                          "the readout is off")
-            return
-        self.probe_ref = ref
-        try:
-            cls_name = str(method.getDeclaringClass().getName())[:60]
-        except Exception:
-            cls_name = "unknown"
-        self.log_msg("lens: the plugin now watches the capture results to see which sub-camera "
-                     "streams (callback class " + cls_name + "; module key "
-                     + key_family(self.key_lens) + ", zoom key in the result "
-                     + key_family(self.key_ratio) + ", zoom key in the request "
-                     + key_family(self.key_ask) + ", crop key " + key_family(self.key_crop) + ")")
-        try:
-            # метка «подписка жива»: если приложение умрёт с ней, следующий запуск не подписывается
-            self.set_setting("probe_live", now())
-        except Exception:
-            pass
-
-    def probe_key_names(self, result, label="the first result"):
-        """Один раз на подпись перечислить теги результата: что HAL вообще туда кладёт.
-
-        Это ответ на вопрос «нас сломал ключ или телефон»: если тег activePhysicalId в списке
-        есть — виноваты мы, нет — значит Vivo не отчитывается о модуле. Вызывается дважды: на
-        фронте и на первом тыловом ответе с названным модулем, потому что фронтальная камера не
-        логическая и её список ничего не доказывает."""
-        try:
-            raw = result.getKeys()
-        except Exception as e:
-            self.log_once("lens-keys", "lens: the result cannot list its own tags ("
-                                        + one_line(e, 80) + ")")
-            return
-        keys = java_items(raw)
-        if not keys:
-            try:
-                keys = list(raw)       # SDK может отдать и то, что перебирается без рефлексии
-            except Exception:
-                keys = []
-        hits, vendor = [], []
-        for key in keys[:200]:
-            try:
-                tag = str(key.getName())
-            except Exception:
-                continue
-            if "logicalMultiCamera" in tag or "zoomRatio" in tag or "cropRegion" in tag \
-                    or "focalLength" in tag:
-                hits.append(tag.split(".")[-1])
-            # всё, что лежит вне android.*, — приватные теги производителя: именно там у Vivo живут
-            # переключатели линз, которыми её же приложение пользуется в обход кратности
-            elif not tag.startswith("android."):
-                vendor.append(tag)
-        self.log_msg(f"lens: {label} carries {len(keys)} tags; of interest: "
-                     + (", ".join(hits[:6]) if hits else "none of activePhysicalId / zoomRatio / "
-                                                         "cropRegion / focalLength"))
-        self.log_msg("lens: " + (f"{len(vendor)} of them are outside the android namespace: "
-                                 + ", ".join(sorted(set(vendor))[:6]) if vendor else
-                                 "not a single tag outside android.* — this HAL keeps no private "
-                                 "result tags for third-party apps"))
-
-
-
-    def observe_crop(self, result, value):
-        """Кроп кадра — второй, независимый от id модуля признак того, какой сенсор стримит."""
-        if self.key_crop is None or result is None:
-            return
-        try:
-            crop = result.get(self.key_crop)
-            if crop is None:
-                return
-            shape = (int(crop.width()), int(crop.height()))
-        except Exception as e:
-            self.key_crop = None
-            self.log_once("lens-crop", "lens: the crop region is not readable ("
-                                        + one_line(e, 80) + ")")
-            return
-        area = shape[0] * shape[1]
-        self.crop_max = max(self.crop_max, area)
-        if shape == self.crop_last or self.crop_logged >= ZOOM_LOG_MAX:
-            return
-        self.crop_last = shape
-        self.crop_logged += 1
-        at = f" at {value:.2f}x" if value is not None else ""
-        share = area / self.crop_max if self.crop_max else 1.0
-        self.log_msg(f"lens: the frame{at} is cropped to {shape[0]}x{shape[1]}"
-                     + (f", {share:.0%} of the widest crop in this session" if share < 0.98
-                        else " — the widest crop of this session, so the sensor area is used whole"))
-
-    def find_capture_callback(self, clazz):
-        """onCaptureCompleted на реальном классе колбэка: вверх по иерархии, мосты не берём."""
-        steps = 0
-        while clazz is not None and steps < 8:
-            try:
-                for m in clazz.getDeclaredMethods():
-                    if str(m.getName()) != "onCaptureCompleted" or m.getParameterCount() != 3:
-                        continue
-                    flags = int(m.getModifiers())
-                    if flags & 0x0040 or flags & 0x1000:   # ABSTRACT | SYNTHETIC
-                        continue
-                    try:
-                        m.setAccessible(True)
-                    except Exception:
-                        pass
-                    return m
-                clazz = clazz.getSuperclass()
-                steps += 1
-            except Exception:
-                return None
-        return None
-
-    def observe_capture_result(self, result, request=None):
-        """Id модуля из результата, крат из запроса, кроп — откуда что дастся.
-
-        Чтения разнесены по try/except. В 3.11 отказ прочесть крат заглушил чтение модуля —
-        и журнал снова молчал про главный вопрос 4.0."""
-        if result is None or self.probe_ref is False or not self.round_camera_open():
-            return
-        self.lens_seen += 1
-        if not self.key_names_done:
-            self.key_names_done = True
-            self.probe_key_names(result, "the first result")
-        module = None
-        try:
-            module = result.get(self.key_lens)
-        except Exception as e:
-            self.probe_ref = False
-            self.log_msg("lens: the results do not carry the sub-camera id (" + one_line(e, 90)
-                         + ") - the readout is off")
-            return
-        # Журнал 3.12: в результате лежит крат, который HAL применил сам (2.08x там, где в сессию
-        # ушло 3.33x), а лестнице нужен запрос — то, что действительно ушло в камеру. Результат
-        # остаётся запасным источником, а расхождение двух значений — отдельной строкой: это тоже
-        # данные, и именно из-за них лесенка в 3.12 не шагнула ни на ступень.
-        v_req = None
-        if request is not None and self.key_ask is not None:
-            try:
-                v_req = request.get(self.key_ask)
-            except Exception as e:
-                self.key_ask = None
-                self.log_once("lens-ask", "lens: the zoom is not readable from the request ("
-                              + one_line(e, 80) + ")")
-        v_res = None
-        if self.key_ratio is not None:
-            try:
-                v_res = result.get(self.key_ratio)
-            except Exception as e:
-                self.key_ratio = None
-                self.log_once("lens-ratio", "lens: the zoom is not readable from the result ("
-                              + one_line(e, 80) + ")")
-        value = None
-        try:
-            if v_req is not None:
-                value = float(v_req)
-            elif v_res is not None:
-                value = float(v_res)
-        except Exception:
-            value = None
-        try:
-            if v_req is not None and v_res is not None and abs(float(v_req) - float(v_res)) > 0.15:
-                self.log_once("lens-split",
-                              f"lens: the request says {float(v_req):.2f}x but the result reports "
-                              f"{float(v_res):.2f}x — the HAL applied another ratio than the one the "
-                              "session was told")
-        except Exception:
-            pass
-        self.observe_crop(result, value)
-        name = str(module) if module is not None else "none"
-        if name != "none":
-            self.lens_named += 1
-            if not self.key_names_named:
-                # первый перечень тегов пришёл с фронталки, где логической камеры нет вовсе: без
-                # второго замера «тега нет» неотличимо от «мы смотрели не ту камеру»
-                self.key_names_named = True
-                self.probe_key_names(result, f"the first result naming module {name}")
-        if value is not None and value != value:
-            value = None
-        # ради этих трёх строк всё и затевалось: HAL либо перешёл на наш модуль, либо нет
-        if name != "none" and self.tele_pid:
-            if name == self.tele_pid:
-                if not self.lift_locked:
-                    self.lift_locked = True
-                    self.lens_last = name      # одна строка вместо двух про тот же модуль
-                    here = f" at {value:.2f}x" if value is not None else ""
-                    self.log_msg(f"lens: the HAL streams module {name}{here} — "
-                                 f"the lift found the switch point, it stays at "
-                                 f"{self.lift_target():.2f}x")
-                self.lift_stuck = 0
-            else:
-                # считаем вслух только те кадры, где наш крат действительно дошёл до сессии:
-                # на чужом значении (щипок пользователя) лестницу поднимать нельзя
-                target = self.lift_target()
-                seen = value
-                if seen is None:
-                    # HAL не положил крат в результат — тогда верим наблюдателю setRepeatingRequest
-                    seen = self.zoom_session_max
-                if target and seen is not None and abs(seen - target) <= 0.10:
-                    self.lift_step_up(name)
-        if value is not None:
-            lo, hi = self.lens_range.get(name, (value, value))
-            self.lens_range[name] = (min(lo, value), max(hi, value))
-            # 3.15: кадр на телевике — тот, что ушёл в кружок при кнопке 3× (запрос, а не промежуточный
-            # жест); по этим кадрам в конце записи решаем, перископ это был или кроп основного
-            if name != "none" and self.tele_ratio and value >= self.tele_ratio * TELE_BAND:
-                self.tele_frames[name] = self.tele_frames.get(name, 0) + 1
-        if name == self.lens_last:
-            return
-        self.lens_last = name
-        if self.probe_logged < ZOOM_LOG_MAX:
-            self.probe_logged += 1
-            self.log_msg("lens: the HAL streams module " + name
-                         + (f" at {value:.2f}x" if value is not None else ""))
-
-    def lens_blind_note(self):
-        """Вслух о том, что чтение модулей не дало данных — и почему именно."""
-        if self.probe_ref is False or self.probe_ref is None:
-            return
-        if self.lens_named:
-            return
-        if not self.lens_seen:
-            self.log_msg("lens: no capture result reached the plugin while the camera was open — "
-                         "the lift ladder could not move on its own, and the step stays at "
-                         f"{self.lift_target():.2f}x")
-            return
-        self.log_msg(f"lens: {self.lens_seen} capture results were read — "
-                     "none of them named a sub-camera: this HAL does not report which module "
-                     "streams, so the ladder cannot be driven by the zoom ratio; the remaining "
-                     "so 3× stays a digital crop of the main module")
-
-    def lens_map_summary(self):
-        """Одна строка в конце записки: каким модулем телефон отвечал на какие краты."""
-        if self.probe_ref in (None, False):
-            return
-        if not self.lens_range:
-            self.log_msg("lens map: the capture results carried no sub-camera id at all - this HAL "
-                         "does not tell apps which module streams")
-        else:
-            # «none» — это результаты без id модуля (фронталка, у неё нет логической камеры): в карте
-            # их быть не должно, иначе строка выглядит так, будто телефон переключается на «none»
-            named = {m: v for m, v in self.lens_range.items() if m != "none"} or self.lens_range
-            parts = ", ".join(f"module {m}: {lo:.2f}-{hi:.2f}x"
-                              for m, (lo, hi) in sorted(named.items()))
-            top = (f"{self.zoom_session_max:.2f}x" if self.zoom_session_max is not None
-                   else "the top of the range")
-            if "none" in self.lens_range and self.lens_range != named:
-                # «none» — это фронталка: у неё нет логической камеры, в карте модулей её быть не должно
-                self.log_msg("lens map: results with no module id (the front camera has no logical "
-                             "grouping) are left out of the map above")
-            if self.tele_pid and self.tele_pid in self.lens_range:
-                self.log_msg(f"lens map: {parts} - the periscope (module {self.tele_pid}) does "
-                             "stream, and this is where it takes over")
-            elif self.tele_pid and len(named) > 1:
-                # журнал 3.12: модули 2 и 4 переключаются кратом, а 3 не появляется никогда —
-                # «переключается сам» про них двоих вводило в заблуждение
-                self.log_msg(f"lens map: {parts} - module {self.tele_pid} (the periscope) never "
-                             f"streamed, although the camera was told up to {top}; the ratio picks "
-                             "the wide and the main sensor but not the telephoto on this build")
-            elif self.tele_pid:
-                self.log_msg(f"lens map: {parts} - one module served the zoom range up to {top}, "
-                             f"and module {self.tele_pid} never appeared")
-            elif len(self.lens_range) > 1:
-                # перископ не опознан вообще (нет кандидата) — тогда просто констатация переключения
-                self.log_msg(f"lens map: {parts} - the HAL switches modules by itself, so a lift "
-                             "only has to clear the boundary between them")
-            else:
-                self.log_msg(f"lens map: {parts} - one module served the whole zoom range, so the "
-                             "requested ratio is not what picks the lens here")
-        self.lens_range = {}
-
-    def round_verdict(self):
-        """3.15: итог по кружку — перископ ли снял 3×, или цифровой кроп основного модуля.
-
-        Решаем по кадрам, которые ушли в запись на крате телевика (tele_frames), а не по карте
-        модулей за всё открытие камеры: карта 3.14 говорила «модуль 3 не появился», но не говорила,
-        на какие кадры 3× пришёлся. Итог печатается в журнал и всплывает плашкой в конце записи,
-        чтобы не открывать журнал после каждого кружка. Без чтения модулей вердикт не выносим."""
-        frames = self.tele_frames
-        self.tele_frames = {}
-        if self.probe_ref in (None, False):
-            return
-        total = sum(frames.values())
-        if not total:
-            return
-        pid = str(self.tele_pid) if self.tele_pid else None
-        if pid is None or total < TELE_VERDICT_FRAMES:
-            if pid is None:
-                self.log_msg(f"round video: {total} frames on the telephoto stretch, but the periscope "
-                             "candidate is unknown - no verdict")
-            else:
-                self.log_msg(f"round video: only {total} frames on the telephoto stretch - too few "
-                             "for a verdict")
-            return
-        tele = frames.get(pid, 0)
-        others = {m: c for m, c in frames.items() if m != pid}
-        main = max(others, key=others.get) if others else "none"
-        if tele / total >= TELE_VERDICT_SHARE:
-            kind = "periscope"
-            self.log_msg(f"round video: telephoto 3x = periscope (module {pid}) on {tele} of {total} frames")
-            ok_text = tr("Кружок на 3× снят перископом (модуль " + pid + ")",
-                         "This 3x round video is from the periscope (module " + pid + ")")
-        elif tele == 0:
-            kind = "crop"
-            self.log_msg(f"round video: telephoto 3x = digital crop of module {main}, the periscope "
-                         f"(module {pid}) never streamed in {total} frames")
-            bad_text = tr("Кружок на 3× — кроп модуля " + main + ", перископ не включился",
-                          "This 3x round video is a crop of module " + main + ", the periscope did not stream")
-        else:
-            kind = "mixed"
-            self.log_msg(f"round video: telephoto 3x = mixed, module {pid} on {tele} of {total} frames, "
-                         f"the rest on module {main}")
-            bad_text = tr(f"Кружок на 3× — перископ лишь в {tele} из {total} кадров",
-                          f"This 3x round video is the periscope in only {tele} of {total} frames")
-        if not self.get_setting("round_verdict", True):
-            return
-        try:
-            if kind == "periscope":
-                BulletinHelper.show_success(ok_text)
-            else:
-                BulletinHelper.show_error(bad_text)
-        except Exception as e:
-            self.log_once("verdict-toast", f"round video: the verdict could not be shown ({one_line(e, 80)})")
-
-    def zoom_summary(self):
-        """Итог по зуму за открытие камеры: лимит строк мог съесть плато, а нужен именно верх.
-
-        В 3.8 эта строка вела себя хуже, чем её отсутствие: «the camera was told 6.00x» показывала
-        последнее значение щипка,
-        а не плато кнопки 3x, и потому путала. Теперь — диапазон того, что действительно дошло до сессии,
-        и число показанных строк отдельно от числа изменений."""
-        lo, hi, nudge = self.zoom_min, self.zoom_max, self.nudge_sets
-        changes, printed = self.zoom_logged, self.zoom_printed
-        self.zoom_min = self.zoom_max = None
-        self.nudge_sets = 0
-        if lo is None:
-            return
-        line = (f"zoom summary: the app asked for {changes} different values between {lo:.2f}x and "
-                f"{hi:.2f}x ({printed} lines printed)")
-        if self.zoom_session_max is not None:
-            line += (f", the session was told {self.zoom_session_min:.2f}x to "
-                     f"{self.zoom_session_max:.2f}x")
-        if self.tele_ratio:
-            line += f", the periscope (cam {self.tele_pid}) matches at {self.tele_ratio:.2f}x"
-            if self.lift_maxed:
-                line += f", the lift ran out of steps at {self.lift_target():.2f}x without a switch"
-            elif self.lift_locked:
-                line += f", the lift stopped climbing at {self.lift_target():.2f}x, where the HAL switched"
-            if nudge:
-                if self.lift_sent_min is not None and self.lift_sent_max is not None \
-                        and self.lift_sent_max - self.lift_sent_min > 0.01:
-                    lifted = (f"{self.lift_sent_min:.2f}x, then up to {self.lift_sent_max:.2f}x "
-                              f"(the current step is {self.lift_target():.2f}x)")
-                else:
-                    lifted = f"{self.lift_target():.2f}x"
-                line += f", the plugin lifted {nudge} request{'s' if nudge != 1 else ''} to {lifted}"
-            elif hi < self.tele_ratio:
-                line += " — the request stayed below that point, so 3× was a crop of the main sensor"
-            else:
-                # 3.14: строка обещала «модуль переключился, просто поток мал», хотя та же запись
-                # строкой ниже доказывала обратное. Ответ даёт только lens map.
-                line += (" — the request passed that point; whether the periscope actually streamed "
-                         "is answered by the lens map line of this journal, not by this one")
-        self.log_msg(line)
-
     def apply_request_stabilization(self, builder):
-        """Стабилизация в билдер запроса камеры.
+        """Стабилизация в билдер запроса камеры — только на задней камере кружка.
 
-        CameraX зовёт createCaptureRequest на каждый кадр (в журнале 3.1 — ~30 вызовов в
-        секунду, интервал ~33 мс), поэтому горячий путь должен быть дешёвым: план и
-        упакованные значения считаем один раз на открытие камеры, дальше только builder.set().
-        Стабилизация держится именно благодаря этому: ключи живут только в том билдере,
-        который ушёл в сессию."""
+        CameraX зовёт createCaptureRequest на каждый кадр, поэтому горячий путь дешёвый: план и
+        упакованные значения считаем один раз на открытие камеры, дальше только builder.set()."""
         if builder is None or self.stab_fail:
             return
         if self.stab_plan is NO_PLAN:
@@ -2438,7 +671,6 @@ class RoundCamVivoPlugin(BasePlugin):
             # раз в полсекунды проверяем, что кружок ещё открыт: чужие камеры не трогаем
             if now() - self.stab_check_at > STAB_RECHECK:
                 self.stab_check_at = now()
-                self.maybe_refresh_reach()
                 if (not self.ctx and self.active is None) or \
                         (self.active is not None and is_closed(self.active)):
                     self.stab_summary()
@@ -2461,16 +693,13 @@ class RoundCamVivoPlugin(BasePlugin):
             return
 
         # ---------- план ещё не посчитан: дорогой путь, один раз на открытие камеры ----------
-        if not self.get_setting("force_stab", True):
-            return
         if not self.ctx and (self.active is None or is_closed(self.active)):
             return  # кружок не открывается и не открыт — чужие камеры не трогаем
         session = self.session()
         if session is None:
             return
-        if is_front(session) and (self.get_setting("front_no_stab", False)
-                                  or not self.get_setting("front_stab_keys", False)):
-            self.log_once("device-front", "stabilization: the front camera is left to CameraX")
+        if is_front(session):
+            self.log_once("device-front", "stabilization: the front camera is left to the app")
             self.stab_plan = NO_PLAN
             return
         chars = self.camera_characteristics()
@@ -2482,7 +711,7 @@ class RoundCamVivoPlugin(BasePlugin):
             self.log_once("device-none", "stabilization: the rear camera offers no stabilization mode")
             self.stab_plan = NO_PLAN
             return
-        self.stab_front = is_front(session)
+        self.stab_front = False
         items = []
         for key, value, label in plan:
             obj = boxed(value)
@@ -2513,7 +742,7 @@ class RoundCamVivoPlugin(BasePlugin):
                 self.ctx[-1]["applied"].add(text)
 
     def stab_summary(self):
-        """Итог по ключам, когда камера закрылась: одна строка вместо сотен, как было в 3.1."""
+        """Итог по ключам, когда камера закрылась: одна строка вместо сотен."""
         n = self.stab_sets
         self.stab_plan = None
         self.stab_written = False
@@ -2521,43 +750,6 @@ class RoundCamVivoPlugin(BasePlugin):
         if n:
             self.log_msg(f"stabilization: the keys went into {n} capture request"
                          + ("" if n == 1 else "s") + " while the camera was open")
-
-    def inject_stabilization(self, builder):
-        """Стабилизация для превью, которое сейчас соберётся. Камеру не опознали — не трогаем."""
-        if not self.get_setting("force_stab", True):
-            return
-        try:
-            chars = self.camera_characteristics()
-            if chars is None:
-                self.log_once("stab-cam", "stabilization: camera is not identified, left as the app set it")
-                return
-            if self.stabilization_blocked_by_dual(self.session()):
-                return
-            facing = self.facing_name(chars)
-            if facing == "front" and self.get_setting("front_no_stab", False):
-                self.log_once("stab-front-off", "stabilization: off on the front camera (plugin setting)")
-                return
-            mode = self.stab_mode(chars)
-            if mode is None:
-                self.log_once(f"stab-none-{facing}",
-                              f"stabilization: the {facing} camera does not support it, left as is")
-                return
-            extender, error = camera2_extender(builder)
-            if extender is None:
-                self.log_once("stab-interop", "stabilization: the Camera2Interop option route is unavailable "
-                                              f"({error}); the capture request keys are used instead")
-                return
-            value, name = mode
-            if not set_request_option(extender, static_field(CAPTURE_REQUEST, "CONTROL_VIDEO_STABILIZATION_MODE"), value):
-                self.log_once(f"stab-fail-{facing}", f"stabilization: {facing} camera, the app refused the option")
-                return
-            optical = self.apply_optical(chars, extender)
-            self.log_once(f"stab-{facing}-{value}",
-                          f"stabilization: {facing} camera, {name}" + (", optical on" if optical else ""))
-            if self.ctx:
-                self.ctx[-1]["applied"].add(f"stabilization {name}" + (" + OIS" if optical else ""))
-        except Exception as e:
-            self.log_once("stab-err", f"stabilization: {e}")
 
     # ---------- открытие и закрытие камеры ----------
     def bind_begin(self, session):
@@ -2567,22 +759,6 @@ class RoundCamVivoPlugin(BasePlugin):
         self.stab_sets = 0
         self.stab_plan = None
         self.stab_check_at = 0.0
-        self.zoom_logged = 0
-        self.zoom_key = None
-        self.zoom_session = None
-        self.zoom_session_key = None
-        self.zoom_session_logged = 0
-        self.zoom_last_ask = None
-        self.zoom_printed = 0
-        self.zoom_session_min = self.zoom_session_max = None
-        self.probe_logged = 0
-        self.lens_last = None
-        self.lens_range = {}
-        self.zoom_min = self.zoom_max = None
-        self.nudge_sets = 0
-        self.reach_off = False
-        self.reach_front = True
-        self.reach_check_at = 0.0
         self.ctx.append({"s": session, "t0": now(), "applied": set()})
 
     def bind_end(self, session):
@@ -2590,298 +766,10 @@ class RoundCamVivoPlugin(BasePlugin):
         try:
             if is_closed(session):
                 return
-            who = "seamless mode, " if is_dual(session) else f"#{self.track(session)} "
-            who += "front" if is_front(session) else "rear"
+            who = "front" if is_front(session) else "rear"
             applied = ", ".join(sorted(c["applied"])) if c else ""
             self.log_msg(f"{who}: bound in {int((now() - c['t0']) * 1000) if c else -1} ms, "
                          f"{get_field(session, 'recordingFrameRate')} fps"
-                         + (f", {applied}" if applied else "")
-                         + ("" if get_field(session, "camera") is not None else ", CAMERA IS NOT BOUND"))
+                         + (f", {applied}" if applied else ""))
         except Exception as e:
             self.log_msg(f"opening the camera: {e}")
-
-    # ---------- размер кадра, частота, кнопки зума ----------
-    def preview_sizes(self, sixty, sizes):
-        """Порядок размеров превью: хак 1280×720 для Pixel (uw_720p).
-
-        1280×720 вместо 1792×1008, иначе ширик на Pixel 11 Pro теряет кадры."""
-        s = self.ctx[-1]["s"] if self.ctx else self.active
-        if s is None or is_dual(s):
-            return None
-        if is_front(s) or not self.get_setting("uw_720p", False):
-            return None
-        if sixty is None or sixty.isEmpty() or sizes is None:
-            return None
-        pick = None
-        for size in sizes.toArray():
-            w, h = jnum(size.getWidth()), jnum(size.getHeight())
-            if (max(w, h), min(w, h)) == UW_PREVIEW and sixty.contains(size):
-                pick = size
-                break
-        if pick is None:
-            self.log_once("sizes-none", "no 1280×720 at 60 FPS, frame size left as is")
-            return None
-        res = new_instance("java.util.ArrayList", sizes)
-        res.remove(pick)
-        res.add(jint(0), pick)
-        if self.ctx:
-            self.ctx[-1]["applied"].add("frame 1280×720")
-        return res
-
-    def encoder_fps(self, view):
-        """Частоту кружка приложение берёт с камеры в момент старта записи. Фронталка у нас в 30, и без этого
-        кружок, начатый с неё, писался бы в 30 целиком, даже куски с основной камерой в 60."""
-        if not self.get_setting("front_no_60", True) or jbool(get_field(view, "useCamera2")):
-            return None
-        s = get_field(view, "cameraXSession")
-        if s is None or is_dual(s) or not jbool(self.config_call("getExtendedFramesPerSecond")):
-            return None
-        if jnum(get_field(s, "recordingFrameRate")) >= 60:
-            return None
-        if self.get_setting("rear_no_60", False):
-            # тыл тоже в 30 — поднимать частоту энкодера некуда, иначе в файл пойдут двойные кадры
-            self.log_msg("recording at 30 fps: the rear camera runs at 30 as well (stabilization setting)")
-            return None
-        self.log_msg("recording at 60 fps: it started on the front camera (30 fps), the rear one will run at 60")
-        return 60
-
-    @staticmethod
-    def camera_shape(chars):
-        """Физические модули логической камеры: (список id, причина отказа).
-
-        Пустой список без ошибки — так делают HAL, которые не отдают сторонним приложениям
-        перископ и ширик отдельными камерами (Vivo X300). Отдельно фиксируем исключение:
-        «не удалось прочитать» и «камер нет» — это разные диагнозы."""
-        try:
-            raw = chars.getPhysicalCameraIds()
-        except Exception as e:
-            return [], f"error ({one_line(e, 70)})"
-        if raw is None:
-            return [], "null"
-        size = None
-        for reader in ("size", "length"):
-            try:
-                size = jnum(getattr(raw, reader)())
-                break
-            except Exception:
-                continue
-        try:
-            ids = [str(pid) for pid in java_items(raw)]
-        except Exception as e:
-            return [], f"unreadable ({one_line(e, 50)}, size={size})"
-        if not ids and size:
-            return [], f"iteration failed (size={size})"
-        return ids, (f"count={size}" if size is not None else "")
-
-    @staticmethod
-    def lens_name(ratio, real_lens=True) -> str:
-        """Какая линза стоит за зум-стопом Vivo X300: 0,65× — ширик 15 мм, 1× — 200 МП 23 мм,
-        3× — перископ 70 мм, если он вообще доступен приложению (real_lens). Отдельного модуля
-        6× нет: в родной камере это кроп с перископа (140 мм эквивалента)."""
-        if ratio < 0.85:
-            return "ultrawide" if real_lens else "wider FOV"
-        if ratio <= 1.6:
-            return "main"
-        if not real_lens:
-            return "digital crop"
-        if ratio <= 5.0:
-            return "telephoto"
-        return "telephoto crop"
-
-    def lens_stops(self, ratios, cam_id=None, max_zoom=None):
-        """Зум-стопы, по которым приложение ставит кнопки модулей (ширик/основная/телевик).
-
-        Родные стопы всегда пишем в журнал: по ним видно, есть ли вообще кнопка телевика
-        и на каком зуме она стоит. Переписываем их только по тумблеру tele_stop
-        (это хак для Pixel 11 Pro: его телевик по углу обзора 4,29×, а включается с 5×)."""
-        vals = []
-        try:
-            if ratios is not None:
-                vals = [float(r) for r in ratios]
-        except Exception:
-            vals = []
-        if vals:
-            where = ""
-            if cam_id is not None:
-                where = f" (camera {cam_id}"
-                try:
-                    where += f", {self.facing_name(self.characteristics_of(cam_id))}"
-                except Exception:
-                    pass
-                if max_zoom is not None:
-                    try:
-                        where += f", min {float(max_zoom):g}x"
-                    except Exception:
-                        pass
-                where += ")"
-            real, note = True, ""
-            try:
-                if cam_id is not None:
-                    phys, err = self.camera_shape(self.characteristics_of(cam_id))
-                    if phys:
-                        note = " — the telephoto module is exposed: " + ", ".join(phys)
-                    elif err and not err.startswith("count="):
-                        note = f" — the sub-camera list could not be read ({err})"
-                    else:
-                        real = False
-                        note = (" — this phone hands third-party apps no sub-cameras, so the stop"
-                                " above 1× is a digital crop, not the periscope")
-            except Exception:
-                pass
-            self.log_once(f"stops-native-{cam_id}",
-                          f"zoom stops{where}: "
-                          + ", ".join(f"{v:g}× ({self.lens_name(v, real)})" for v in vals) + note)
-        if not vals or not self.get_setting("tele_stop", False):
-            return None
-        out = [float(int(v) + 1) if v > 1.5 and v - int(v) > 0.05 else v for v in vals]
-        if out == vals:
-            return None
-        self.log_once("stops", "zoom buttons: "
-                      + ", ".join(f"{a:.2f}×→{b:g}×" for a, b in zip(vals, out) if a != b))
-        return jarray(jfloat)(out)
-
-    # ---------- уборка памяти плагинов ----------
-    def defer_sweep(self) -> bool:
-        """Приложение зовёт уборку из своего фонового потока раз в 10 с. True — пропустить её."""
-        s = self.active
-        if s is not None and is_closed(s):
-            if self.active is s:
-                self.active = None
-            s = None
-        if s is None or not self.get_setting("defer_sweep", True):
-            self.sweep_since = None
-            return False
-        if self.sweep_since is None:
-            self.sweep_since = now()
-            self.log_msg("memory cleanup waits while the camera is open")
-        elif now() - self.sweep_since > SWEEP_DEFER_LIMIT:
-            self.sweep_since = None
-            return False
-        return True
-
-    # ---------- наблюдение за камерой ----------
-    def track(self, session):
-        """Следим, открылась ли камера и не сломалась ли. Возвращает её номер для журнала."""
-        key = session.hashCode()
-        t = self.tracked.get(key)
-        first = t is None
-        if first:
-            self.cam_count += 1
-            t = {"s": session, "n": self.cam_count, "created": now(), "retries": 0, "errors": 0}
-            self.tracked[key] = t
-        t.update(phase="start", t_bind=now(), err_since=None, last="", hal_wait=False)
-        if first:
-            self.reschedule(key, POLL_START_MS)
-        return t["n"]
-
-    def reschedule(self, key, delay_ms):
-        run_on_ui_thread(lambda: self.poll(key), delay_ms)
-
-    def stop_watch(self, key, why):
-        t = self.tracked.pop(key, None)
-        if t is not None:
-            self.log_msg(f"#{t['n']}: {why}")
-
-    def poll(self, key):
-        t = self.tracked.get(key)
-        if t is None:
-            return
-        try:
-            if is_closed(t["s"]):
-                self.stab_summary()
-                self.zoom_summary()
-                self.lens_map_summary()
-                self.lens_blind_note()
-                self.round_verdict()
-                try:
-                    self.set_setting("probe_live", 0)   # закрылось само: прошлый запуск чист
-                except Exception:
-                    pass
-                self.stop_watch(key, "camera closed")
-                if self.active is not None and self.active.hashCode() == key:
-                    self.active = None  # не держим в памяти ни камеру, ни экран записи
-                return
-            if now() - t["created"] > WATCH_LIMIT or is_dual(t["s"]):
-                self.stop_watch(key, "no longer watched")
-                return
-            delay = POLL_START_MS if jbool(get_field(t["s"], "isBinding")) else self.check(t)
-            t["errors"] = 0
-        except Exception as e:
-            t["errors"] += 1
-            if t["errors"] >= POLL_ERRORS or key not in self.tracked:
-                self.stop_watch(key, f"no longer watched, error: {e}")
-                return
-            delay = POLL_WATCH_MS
-        self.reschedule(key, delay)
-
-    def check(self, t):
-        """Один шаг наблюдения. Возвращает задержку до следующего опроса, мс."""
-        s, n = t["s"], t["n"]
-        kind, err, desc = cam_state(get_field(s, "camera"))
-        elapsed_ms = int((now() - t["t_bind"]) * 1000)
-        if desc != t["last"]:
-            t["last"] = desc
-            self.log_msg(f"#{n}: {desc} (+{elapsed_ms} ms)")
-        if kind == "OPEN" and err is None:
-            t["err_since"] = None
-            t["hal_wait"] = False
-            if t["phase"] != "watch":
-                if t["phase"] == "start":
-                    self.log_msg(f"#{n}: camera opened in {elapsed_ms} ms"
-                                 + (f" (restarts: {t['retries']})" if t["retries"] else ""))
-                t["phase"] = "watch"
-                t["retries"] = 0
-            return POLL_WATCH_MS
-        if err in HOPELESS_ERRORS:
-            if t["phase"] != "gaveup":
-                self.log_msg(f"#{n}: {desc}, a restart will not help, waiting")
-                t["phase"] = "gaveup"
-            return POLL_WATCH_MS
-        # Упал системный модуль камеры: камеры на секунды пропадают из системы. Перезапуск сейчас
-        # не найдёт камеру и только потратит попытки — ждём, CameraX откроет камеру сама.
-        if not hal_ready():
-            if not t["hal_wait"]:
-                t["hal_wait"] = True
-                self.log_msg(f"#{n}: cameras are gone from the system, waiting")
-            t["t_bind"] = now()
-            t["err_since"] = None
-            return POLL_START_MS
-        if t["hal_wait"]:
-            t["hal_wait"] = False
-            t["t_bind"] = now()
-            self.log_msg(f"#{n}: cameras are back")
-            return POLL_START_MS
-        broken = is_broken(kind, err)
-        if t["phase"] == "start":
-            if broken:
-                t["err_since"] = t["err_since"] or now()
-                if now() - t["err_since"] >= ERROR_GRACE_START:
-                    self.restart(t, desc)
-                    return POLL_START_MS
-            else:
-                t["err_since"] = None
-            if now() - t["t_bind"] >= START_TIMEOUT:
-                self.restart(t, f"{desc}, not open after {elapsed_ms} ms")
-            return POLL_START_MS
-        if t["phase"] == "watch":
-            t["err_since"] = t["err_since"] or now()
-            if now() - t["err_since"] >= (ERROR_GRACE_WATCH if broken else REOPEN_GRACE_WATCH):
-                self.restart(t, f"{desc} while in use")
-            return POLL_START_MS
-        return POLL_WATCH_MS  # сдались: ждём, пока камера откроется сама
-
-    def restart(self, t, why):
-        n = t["n"]
-        if not self.get_setting("watchdog", True):
-            self.log_msg(f"#{n}: camera is not working ({why}), restart is off in the settings")
-            t["phase"] = "gaveup"
-            return
-        if t["retries"] >= MAX_RETRIES:
-            self.log_msg(f"#{n}: {MAX_RETRIES} restarts did not help, waiting ({why})")
-            t["phase"] = "gaveup"
-            return
-        t["retries"] += 1
-        self.log_msg(f"#{n}: restart {t['retries']}/{MAX_RETRIES}: {why}")
-        rebind = find_method(SESSION, "rebindCamera")
-        if rebind is not None:
-            invoke_no_args(rebind, t["s"])

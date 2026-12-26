@@ -7,16 +7,16 @@
     {
       "id": "round_cam_vivo",
       "name": "Round Cam Fix (Vivo)",
-      "version": "3.19",
+      "version": "3.20",
       "file": "round_cam_vivo.plugin",
-      "sha256": "f205d85d75c8368cf58e0e167ddd3b8aef586f4c53e17076393b5335bd9e4497",
-      "size": 162633,
-      "description": "RU: Фикс камеры кружков для Vivo X300 и других телефонов на Camera X. Стабилизация: плагин пишет в запрос камеры те же ключи, что Camera2-путь приложения (оптика включена, электронная выключена), и дрожание кадра пропадает. Кнопки зума остаются родными, фронталка и бесшовное переключение не ломаются, не открывшаяся камера перезапускается сама. Телевик: по журналам кнопка 3× на Vivo X300 берёт основной модуль с кропом, а не перископ 3× (70 мм). Плагин пишет в журнал, каким модулем отвечает камера, и после записи на 3× показывает, снят ли кружок перископом или кропом. Меню приложения: «журнал» и «чтение модулей (вкл/выкл)».\n\nEN: Video message camera fix for Vivo X300 and other Camera X phones. Stabilization: the plugin writes the same keys into the camera request as the app's Camera2 path (optics on, electronic off), which stops the frame from shaking. The zoom buttons stay native, the front camera and seamless switching keep working, and a camera that fails to open restarts itself. Telephoto: according to the logs, the 3x button on Vivo X300 uses the main module with a crop, not the 3x periscope (70 mm). The plugin logs which module streams and, after a 3x recording, shows whether the round video came from the periscope or a crop. App menu: \"log\" and \"lens readout (on/off)\".",
+      "sha256": "9697033e98172b32a34f116375c6ce571bc435af45295144eb0ab55f896ca51a",
+      "size": 33624,
+      "description": "RU: Стабилизирует видео кружков на задней камере в режиме Camera X; в настройках можно включить 30 FPS на тылу.\n\nEN: Stabilizes video messages on the rear camera in Camera X; the settings can switch the rear camera to 30 FPS.",
       "author": "Вадим (Round Cam Fix (Pixel)), правка для Vivo X300",
       "category": [
         "media"
       ],
-      "updated_at": "2026-12-26T11:17:15Z",
+      "updated_at": "2026-12-26T11:24:09Z",
       "app_version": ">=13.1.1"
     }
   ]
